@@ -16,7 +16,45 @@ For production deployments, you should enable authentication to:
 
 - Control who can access the API
 - Limit write operations to authorized users
-- Audit API access
+- Attribute requests to a verified client when request auditing is enabled
+
+Request Audit
+-------------
+
+Request auditing is off by default. To record write requests, add the following
+to the gateway's parameters and restart it.
+
+.. code-block:: yaml
+
+   ros2_medkit_gateway:
+     ros__parameters:
+       audit:
+         enabled: true
+         record_for: write
+         exclude_paths: ["/api/v1/health", "/api/v1/docs/**"]
+
+``record_for: write`` records POST, PUT, PATCH and DELETE requests.
+``all`` includes reads and ``none`` records nothing. The gateway matches
+the path without the query string. A single ``*`` matches one segment
+and ``**`` matches across segments. These settings are read at startup.
+
+Each line at INFO on the gateway's ``<logger>.audit`` logger starts with
+``request_audit`` and contains JSON with the request timestamp, method, path,
+HTTP status and verified access-token subject and role. A request without a
+verified access token is recorded with ``caller: null``. An optional valid
+token can identify a caller on an open route. An invalid optional token
+does not make the route private. Audit records omit headers, credentials,
+request bodies and query strings. When a fault clear reports automatically
+cleared faults, the entry includes up to 32 of those codes and indicates
+whether the list was truncated. The gateway also records early responses when
+the HTTP transport has parsed the API method and path.
+
+The queue holds up to 1024 pending records and drops new records if it fills.
+Check ``x-medkit-audit.dropped`` on the full ``GET /api/v1/health``
+response. It counts losses detected by the gateway since startup, including
+queue overflows, sink failures and records filtered by the audit logger's INFO
+level. ``x-medkit-audit.healthy`` is false once a loss is counted. Configure the
+ROS log level and retention for the audit logger at deployment.
 
 Environment Variables
 ---------------------

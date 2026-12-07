@@ -227,9 +227,13 @@ class TestDataProviderPlugin : public GatewayPlugin,
         FaultProviderErrorInfo{FaultProviderError::FaultNotFound, "Fault not found: " + fault_code, 404});
   }
 
-  tl::expected<dto::FaultClearResult, FaultProviderErrorInfo> clear_fault(const std::string & /*entity_id*/,
+  tl::expected<dto::FaultClearResult, FaultProviderErrorInfo> clear_fault(const std::string & entity_id,
                                                                           const std::string & fault_code) override {
-    return dto::FaultClearResult{nlohmann::json{{"code", fault_code}, {"cleared", true}}};
+    nlohmann::json result{{"code", fault_code}, {"cleared", true}};
+    if (entity_id == app_id_ && fault_code == "PLC_OVERPRESSURE") {
+      result["auto_cleared_codes"] = {"PLC_OVERPRESSURE_SYMPTOM"};
+    }
+    return dto::FaultClearResult{std::move(result)};
   }
 
  private:

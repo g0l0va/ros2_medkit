@@ -92,12 +92,7 @@ bool ConfigurableAuthRequirementPolicy::is_public_path(const std::string & path)
   return false;
 }
 
-bool ConfigurableAuthRequirementPolicy::matches_path(const std::string & pattern, const std::string & path) {
-  // Exact match
-  if (pattern == path) {
-    return true;
-  }
-
+std::regex ConfigurableAuthRequirementPolicy::compile_path_pattern(const std::string & pattern) {
   // Convert pattern to regex
   std::string regex_pattern;
   regex_pattern.reserve(pattern.size() * 2);
@@ -136,12 +131,15 @@ bool ConfigurableAuthRequirementPolicy::matches_path(const std::string & pattern
     }
   }
 
-  // Anchor the pattern
-  regex_pattern = "^" + regex_pattern + "$";
+  return std::regex("^" + regex_pattern + "$");
+}
 
+bool ConfigurableAuthRequirementPolicy::matches_path(const std::string & pattern, const std::string & path) {
+  if (pattern == path) {
+    return true;
+  }
   try {
-    std::regex re(regex_pattern);
-    return std::regex_match(path, re);
+    return std::regex_match(path, compile_path_pattern(pattern));
   } catch (const std::regex_error &) {
     return false;
   }

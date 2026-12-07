@@ -101,6 +101,11 @@ http::Result<dto::Health> HealthHandlers::get_health(const http::TypedRequest & 
       return response;
     }
 
+    if (audit_) {
+      const auto health = audit_->health();
+      response.x_medkit_audit = dto::AuditHealth{health.healthy, health.dropped};
+    }
+
     // Operator-actionable warnings the gateway flags without taking itself
     // offline. Collected across every subsystem that can produce one, so the
     // array and its schema version are part of the /health contract whether or

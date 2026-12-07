@@ -20,6 +20,7 @@
 
 #include "ros2_medkit_gateway/core/models/error_info.hpp"
 #include "ros2_medkit_gateway/http/detail/primitives.hpp"
+#include "ros2_medkit_gateway/http/detail/request_context.hpp"
 
 namespace ros2_medkit_gateway {
 
@@ -39,6 +40,10 @@ std::string PluginRequest::path_param(size_t index) const {
 std::string PluginRequest::header(const std::string & name) const {
   const auto & req = *static_cast<const httplib::Request *>(impl_);
   return req.get_header_value(name);
+}
+
+const CallerIdentity * PluginRequest::caller() const noexcept {
+  return http::detail::request_caller(*static_cast<const httplib::Request *>(impl_));
 }
 
 const std::string & PluginRequest::path() const {

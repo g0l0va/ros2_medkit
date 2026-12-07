@@ -645,6 +645,10 @@ if(BUILD_TESTING)
     target_link_libraries(test_thread_safe_entity_cache gateway_core)
   endif()
 
+  medkit_add_gtest(test_request_audit test/test_request_audit.cpp)
+  target_link_libraries(test_request_audit gateway_core)
+  medkit_test_needs_no_domain(test_request_audit)
+
   # DTO contract core (pure C++17, no ROS node)
   medkit_add_gtest(test_dto_contract test/test_dto_contract.cpp)
   target_link_libraries(test_dto_contract gateway_core)

@@ -259,6 +259,9 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   declare_parameter("auth.require_auth_for", "write");
   declare_parameter("auth.issuer", "ros2_medkit_gateway");
   declare_parameter("auth.public_routes", std::vector<std::string>{});
+  declare_parameter("audit.enabled", false);
+  declare_parameter("audit.record_for", "write");
+  declare_parameter("audit.exclude_paths", std::vector<std::string>{});
 
   // The three parameters that carry secrets are never declared with their
   // value: the parameter services serve it to every participant on the domain.
@@ -1513,6 +1516,18 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   rest_config.bind_wait_sec = get_parameter("server.bind_wait_sec").as_int();
   fault_event_source_ = std::make_unique<Ros2FaultEventSource>(*this, build_fault_manager_events_topic(this));
   rest_config.logger_name = get_logger().get_name();
+  rest_config.audit.enabled = get_parameter("audit.enabled").as_bool();
+  rest_config.audit.exclude_paths = get_parameter("audit.exclude_paths").as_string_array();
+  const auto audit_mode = get_parameter("audit.record_for").as_string();
+  if (audit_mode == "none") {
+    rest_config.audit.mode = AuditMode::kNone;
+  } else if (audit_mode == "write") {
+    rest_config.audit.mode = AuditMode::kWrite;
+  } else if (audit_mode == "all") {
+    rest_config.audit.mode = AuditMode::kAll;
+  } else {
+    throw std::invalid_argument("audit.record_for must be none, write or all");
+  }
 
   rest_server_ =
       std::make_unique<RESTServer>(*this, std::make_shared<Ros2LifecycleStateReader>(this), server_host_, server_port_,
@@ -1633,15 +1648,15 @@ void GatewayNode::apply_effective_auth_parameters(bool auth_enabled, const std::
     }
   }
 
-  // Registered after the write-back, its only writer. The auth and server.tls
-  // configuration is consumed once at construction, so a later set would report
-  // a change nobody applied.
+  // These settings are consumed only at construction. Refuse later sets
+  // so the parameter service cannot report a change nobody applied.
   auth_parameter_guard_ = add_on_set_parameters_callback([](const std::vector<rclcpp::Parameter> & parameters) {
     rcl_interfaces::msg::SetParametersResult result;
     result.successful = true;
     for (const auto & parameter : parameters) {
       const std::string & name = parameter.get_name();
-      if (name.rfind("auth.", 0) == 0 || name.rfind("server.tls.", 0) == 0 || name == "aggregation.peer_auth_header") {
+      if (name.rfind("auth.", 0) == 0 || name.rfind("audit.", 0) == 0 || name.rfind("server.tls.", 0) == 0 ||
+          name == "aggregation.peer_auth_header") {
         result.successful = false;
         result.reason = name + " is read at start; restart the gateway with the new configuration";
         return result;
