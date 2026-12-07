@@ -22,6 +22,7 @@
 
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/dto/query.hpp"
+#include "ros2_medkit_gateway/http/detail/request_context.hpp"
 // Re-export the httplib-free handler-result vocabulary so existing includers of
 // typed_router.hpp keep seeing Result/NoContent/Forwarded/ValidatorResult/
 // ResponseAttachments. The markers themselves live in this leaf header, which
@@ -128,6 +129,12 @@ class TypedRequest {
   /// `X-Medkit-No-Fan-Out` present, value irrelevant).
   bool fan_out_disabled() const {
     return req_.has_header("X-Medkit-No-Fan-Out");
+  }
+
+  /// Verified access-token identity, or nullptr for an anonymous request.
+  /// The result is only valid for the duration of this handler call.
+  const CallerIdentity * caller() const noexcept {
+    return detail::request_caller(req_);
   }
 
   /// Returns the request path exactly as the client sent it, **including the

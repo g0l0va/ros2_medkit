@@ -29,6 +29,7 @@
 #include "ros2_medkit_gateway/core/http/handlers/handlers.hpp"
 #include "ros2_medkit_gateway/core/http/http_server.hpp"
 #include "ros2_medkit_gateway/core/http/rate_limiter.hpp"
+#include "ros2_medkit_gateway/core/http/request_audit.hpp"
 #include "ros2_medkit_gateway/core/http/sse_client_tracker.hpp"
 
 // Forward declare RouteRegistry to avoid pulling in full header
@@ -135,6 +136,7 @@ class RESTServer {
   std::unique_ptr<AuthManager> auth_manager_;
   std::unique_ptr<AuthMiddleware> auth_middleware_;
   std::unique_ptr<RateLimiter> rate_limiter_;
+  std::unique_ptr<RequestAudit> request_audit_;
 
   // HTTP/HTTPS server manager
   std::unique_ptr<HttpServerManager> http_server_;

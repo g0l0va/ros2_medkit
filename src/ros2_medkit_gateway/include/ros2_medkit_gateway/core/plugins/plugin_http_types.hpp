@@ -17,6 +17,8 @@
 #include <nlohmann/json.hpp>
 #include <string>
 
+#include "ros2_medkit_gateway/core/auth/caller_identity.hpp"
+
 namespace ros2_medkit_gateway {
 
 /// Thin read-only wrapper over an HTTP request.
@@ -33,6 +35,10 @@ class PluginRequest {
 
   /// Get a request header value by name. Returns empty string if not present.
   std::string header(const std::string & name) const;
+
+  /// Verified access-token identity, or nullptr for an anonymous request.
+  /// The result is only valid for the duration of this handler call.
+  const CallerIdentity * caller() const noexcept;
 
   /// Full request path (e.g. "/api/v1/apps/my_app/data").
   const std::string & path() const;
