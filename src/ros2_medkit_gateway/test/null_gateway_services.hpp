@@ -24,7 +24,7 @@
 namespace ros2_medkit_gateway::test_support {
 
 /// GatewayServices with no service configured and an empty entity cache.
-class NullGatewayServices final : public GatewayServices {
+class NullGatewayServices : public GatewayServices {
  public:
   const ThreadSafeEntityCache & entity_cache() const override {
     return cache_;
@@ -96,7 +96,7 @@ class NullGatewayServices final : public GatewayServices {
     return nullptr;
   }
 
- private:
+ protected:
   ThreadSafeEntityCache cache_;
 };
 

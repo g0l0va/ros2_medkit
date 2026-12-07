@@ -689,6 +689,10 @@ if(BUILD_TESTING)
   target_link_libraries(test_request_audit gateway_core)
   medkit_test_needs_no_domain(test_request_audit)
 
+  medkit_add_gtest(test_request_audit_http test/test_request_audit_http.cpp TIMEOUT 40)
+  target_link_libraries(test_request_audit_http gateway_core)
+  medkit_test_needs_no_domain(test_request_audit_http)
+
   medkit_add_gtest(test_audit_caller test/test_audit_caller.cpp)
   target_link_libraries(test_audit_caller gateway_core)
   medkit_test_needs_no_domain(test_audit_caller)

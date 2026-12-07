@@ -182,7 +182,8 @@ RESTServer::RESTServer(GatewayServices & services, std::shared_ptr<LifecycleStat
     if (!audit_sink) {
       audit_sink = std::make_unique<LoggerRequestAuditSink>();
     }
-    request_audit_ = std::make_unique<AsyncRequestAudit>(std::move(audit_sink));
+    request_audit_ = std::make_unique<AsyncRequestAudit>(std::move(audit_sink), AsyncRequestAudit::kDefaultCapacity,
+                                                         rest_config.audit.byte_budget);
   }
   // Create HTTP/HTTPS server manager with a bounded request thread pool and a
   // bounded keep-alive idle timeout (issue #440). clamp_thread_count keeps the
@@ -289,8 +290,9 @@ RESTServer::RESTServer(GatewayServices & services, std::shared_ptr<LifecycleStat
   // HealthHandlers as a null pointer and silently omit the field.
   sse_client_tracker_ = services_.sse_client_tracker();
 
-  health_handlers_ = std::make_unique<handlers::HealthHandlers>(
-      *handler_ctx_, route_registry_.get(), sse_client_tracker_, rest_config.docs_enabled, rest_config);
+  health_handlers_ =
+      std::make_unique<handlers::HealthHandlers>(*handler_ctx_, route_registry_.get(), sse_client_tracker_,
+                                                 rest_config.docs_enabled, rest_config, request_audit_.get());
   discovery_handlers_ = std::make_unique<handlers::DiscoveryHandlers>(*handler_ctx_);
   data_handlers_ = std::make_unique<handlers::DataHandlers>(*handler_ctx_);
   lifecycle_handlers_ = std::make_unique<handlers::LifecycleHandlers>(*handler_ctx_, services_.plugin_manager(),
@@ -451,7 +453,10 @@ void RESTServer::setup_pre_routing_handler() {
       context.request = &req;
       if (request_audit_) {
         try {
-          context.audit_eligible = audit_filter_.records(req.method, req.path);
+          if (audit_filter_.records(req.method, req.path)) {
+            context.audit_eligible = true;
+            context.audit_cascade_bytes_left = request_audit_->byte_budget();
+          }
         } catch (...) {
           request_audit_->record_drop();
         }

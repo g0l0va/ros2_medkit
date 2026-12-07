@@ -18,9 +18,30 @@
 #include <stdexcept>
 #include <utility>
 
-#include "ros2_medkit_gateway/core/config.hpp"
-
 namespace ros2_medkit_gateway {
+namespace {
+
+bool charge(std::size_t & remaining, std::size_t count, std::size_t unit = 1) {
+  if (count > remaining / unit) {
+    return false;
+  }
+  remaining -= count * unit;
+  return true;
+}
+
+bool charge_string(std::size_t & remaining, const std::string & value) {
+  // Charge capacity and the terminator even for strings stored inline.
+  return charge(remaining, value.capacity()) && charge(remaining, 1);
+}
+
+bool charge_codes(std::size_t & remaining, const std::vector<std::string> & codes) {
+  return charge(remaining, codes.capacity(), sizeof(std::string)) &&
+         std::all_of(codes.begin(), codes.end(), [&](const std::string & code) {
+           return charge_string(remaining, code);
+         });
+}
+
+}  // namespace
 
 RequestAuditFilter::RequestAuditFilter(const AuditConfig & config)
   : record_for_(config.enabled ? config.record_for : AuthRequirement::NONE) {
@@ -44,10 +65,11 @@ bool RequestAuditFilter::records(const std::string & method, const std::string &
   });
 }
 
-AsyncRequestAudit::AsyncRequestAudit(std::unique_ptr<RequestAuditSink> sink, std::size_t capacity)
-  : sink_(std::move(sink)), capacity_(capacity) {
-  if (!sink_ || capacity_ == 0) {
-    throw std::invalid_argument("Request auditing requires a sink and positive queue capacity");
+AsyncRequestAudit::AsyncRequestAudit(std::unique_ptr<RequestAuditSink> sink, std::size_t capacity,
+                                     std::size_t byte_budget)
+  : sink_(std::move(sink)), capacity_(capacity), byte_budget_(byte_budget) {
+  if (!sink_ || capacity_ == 0 || byte_budget_ == 0) {
+    throw std::invalid_argument("Request auditing requires a sink and positive queue and byte capacities");
   }
   worker_ = std::thread(&AsyncRequestAudit::run, this);
 }
@@ -57,15 +79,36 @@ AsyncRequestAudit::~AsyncRequestAudit() {
 }
 
 void AsyncRequestAudit::enqueue(RequestAuditEntry entry) {
+  // Compute the charge outside the queue lock. The entry and its owned capacities
+  // are bounded separately from deque and allocator bookkeeping.
+  auto remaining = byte_budget_;
+  if (!charge(remaining, sizeof(QueuedEntry)) || !charge_string(remaining, entry.method) ||
+      !charge_string(remaining, entry.path) || (entry.caller && !charge_string(remaining, entry.caller->sub)) ||
+      !charge_codes(remaining, entry.cleared_fault_codes) || !charge_codes(remaining, entry.auto_cleared_codes)) {
+    record_drop();
+    return;
+  }
+  const auto bytes = byte_budget_ - remaining;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (closing_ || queue_.size() == capacity_) {
-      ++dropped_;
+    if (closing_ || queue_.size() == capacity_ || bytes > byte_budget_ - retained_bytes_) {
+      ++stats_.dropped;
       return;
     }
-    queue_.push_back(std::move(entry));
+    queue_.push_back({std::move(entry), bytes});
+    retained_bytes_ += bytes;
   }
   ready_.notify_one();
+}
+
+void AsyncRequestAudit::record_drop() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  ++stats_.dropped;
+}
+
+AsyncRequestAudit::Stats AsyncRequestAudit::stats() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return stats_;
 }
 
 void AsyncRequestAudit::drain() {
@@ -88,19 +131,24 @@ void AsyncRequestAudit::run() {
     if (queue_.empty()) {
       return;
     }
-    auto entry = std::move(queue_.front());
-    queue_.pop_front();
-    lock.unlock();
-
-    try {
-      if (sink_->write(entry)) {
-        continue;
+    const auto bytes = queue_.front().bytes;
+    bool written = false;
+    {
+      auto entry = std::move(queue_.front().entry);
+      queue_.pop_front();
+      lock.unlock();
+      try {
+        written = sink_->write(entry);
+      } catch (...) {
+        // A broken sink cannot stop this worker from draining remaining entries.
       }
-    } catch (...) {
-      // A broken sink cannot stop this worker from draining remaining entries.
     }
-    healthy_ = false;
-    ++dropped_;
+    lock.lock();
+    retained_bytes_ -= bytes;
+    if (!written) {
+      stats_.healthy = false;
+      ++stats_.dropped;
+    }
   }
 }
 

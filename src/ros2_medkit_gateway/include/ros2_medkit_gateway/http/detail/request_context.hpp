@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <vector>
@@ -33,6 +34,7 @@ struct RequestContext {
   bool audit_entry_complete{true};
   std::vector<std::string> cleared_fault_codes;
   std::vector<std::string> auto_cleared_codes;
+  std::size_t audit_cascade_bytes_left{0};
 };
 
 /// One request per cpp-httplib worker. Opened before routing and consumed by the response hook.

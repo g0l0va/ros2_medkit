@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -33,10 +34,14 @@ struct ServerIdentity {
   std::string server_version{kGatewayVersion};
 };
 
+inline constexpr std::size_t kDefaultAuditByteBudget = 8 * 1024 * 1024;
+
 struct AuditConfig {
   bool enabled{false};
   AuthRequirement record_for{AuthRequirement::WRITE};
   std::vector<std::string> exclude_paths;
+  /// C++ configuration only. Bounds retained audit entries, including the active write.
+  std::size_t byte_budget{kDefaultAuditByteBudget};
 };
 
 /// Raw configuration values the REST layer reads. Clamping happens where the value is used.

@@ -142,6 +142,10 @@ class TypedRequest {
     return req_.has_header("X-Medkit-No-Fan-Out");
   }
 
+  const std::string & method() const {
+    return req_.method;
+  }
+
   /// Returns the request path exactly as the client sent it, **including the
   /// `/api/v1` prefix**: routes are registered with the prefix already
   /// concatenated (`RouteRegistry::register_all`) and nothing rewrites

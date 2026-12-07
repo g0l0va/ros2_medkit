@@ -14,7 +14,6 @@
 
 #pragma once
 
-#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -28,10 +27,9 @@
 
 #include "ros2_medkit_gateway/core/auth/auth_requirement_policy.hpp"
 #include "ros2_medkit_gateway/core/auth/caller_identity.hpp"
+#include "ros2_medkit_gateway/core/config.hpp"
 
 namespace ros2_medkit_gateway {
-
-struct AuditConfig;
 
 class RequestAuditFilter {
  public:
@@ -63,39 +61,57 @@ class RequestAuditSink {
 
 class AsyncRequestAudit {
  public:
-  explicit AsyncRequestAudit(std::unique_ptr<RequestAuditSink> sink, std::size_t capacity = 1024);
+  static constexpr std::size_t kDefaultCapacity = 1024;
+
+  struct Stats {
+    std::size_t dropped{0};
+    bool healthy{true};
+  };
+
+  explicit AsyncRequestAudit(std::unique_ptr<RequestAuditSink> sink, std::size_t capacity = kDefaultCapacity,
+                             std::size_t byte_budget = kDefaultAuditByteBudget);
   ~AsyncRequestAudit();
 
   /// Drop the incoming entry on overflow. Never wait for the sink.
   void enqueue(RequestAuditEntry entry);
 
-  void record_drop() {
-    ++dropped_;
+  void record_drop();
+
+  std::size_t byte_budget() const {
+    return byte_budget_;
   }
 
   /// Stop accepting entries and drain the queue, after HTTP workers have exited.
   void drain();
 
+  /// Destination health is sticky. Queue overflow increments only the drop count.
+  Stats stats() const;
+
   std::size_t audit_dropped_writes() const {
-    return dropped_.load();
+    return stats().dropped;
   }
 
-  /// Destination health is sticky for this process. Queue overflow is tracked separately.
   bool audit_healthy() const {
-    return healthy_.load();
+    return stats().healthy;
   }
 
  private:
+  struct QueuedEntry {
+    RequestAuditEntry entry;
+    std::size_t bytes;
+  };
+
   void run();
 
   std::unique_ptr<RequestAuditSink> sink_;
   const std::size_t capacity_;
-  std::mutex mutex_;
+  const std::size_t byte_budget_;
+  mutable std::mutex mutex_;
   std::condition_variable ready_;
-  std::deque<RequestAuditEntry> queue_;
+  std::deque<QueuedEntry> queue_;
+  std::size_t retained_bytes_{0};  ///< Includes the entry currently being written.
   bool closing_{false};
-  std::atomic<std::size_t> dropped_{0};
-  std::atomic<bool> healthy_{true};
+  Stats stats_;
   std::thread worker_;
 };
 

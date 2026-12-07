@@ -124,5 +124,32 @@ TEST(RequestAudit, BoundsQueueAndDrainsAfterSinkFailures) {
   EXPECT_FALSE(audit.audit_healthy());
 }
 
+TEST(RequestAudit, ChargesOwnedCapacityWhileReceiverHoldsAnEntry) {
+  std::promise<void> release;
+  auto sink = std::make_unique<ControlledSink>(release.get_future());
+  auto started = sink->started.get_future();
+  auto * observed = sink.get();
+  AsyncRequestAudit audit(std::move(sink), AsyncRequestAudit::kDefaultCapacity, 7000);
+
+  RequestAuditEntry large{"PUT", "/in-flight", 200, 1, {}, {}, {"RELATED"}};
+  large.auto_cleared_codes.front().reserve(4096);
+  audit.enqueue(std::move(large));
+  ASSERT_EQ(started.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+  // Both entries fit on their own. The first one's reserved capacity still
+  // counts while the receiver holds it, even though its string is short.
+  audit.enqueue({"PUT", "/pressure", 200, 2, {}, {}, {std::string(4096, 'x')}});
+  audit.enqueue({"PUT", "/oversized", 200, 3, {}, {}, {std::string(8000, 'x')}});
+  audit.enqueue({"PUT", "/fits", 200, 4, {}, {}, {}});
+  EXPECT_EQ(audit.audit_dropped_writes(), 2u);
+  EXPECT_TRUE(audit.audit_healthy());
+
+  release.set_value();
+  audit.drain();
+  EXPECT_EQ(observed->paths, (std::vector<std::string>{"/in-flight", "/fits"}));
+  EXPECT_EQ(audit.audit_dropped_writes(), 2u);
+  EXPECT_TRUE(audit.audit_healthy());
+}
+
 }  // namespace
 }  // namespace ros2_medkit_gateway

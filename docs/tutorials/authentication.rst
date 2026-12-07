@@ -50,12 +50,24 @@ Entries omit headers, query strings and request bodies. Fault clears include
 ``cleared_fault_codes`` for clears confirmed by the fault service and any
 ``auto_cleared_codes`` reported by the fault service or plugin provider.
 
-The background writer buffers up to 1024 entries and drops new entries when
-the queue fills. Keep INFO enabled for ``request_audit`` to receive entries.
-Filtering that logger counts affected entries as dropped and marks the sink
-unhealthy. The REST server exposes the count and health through
-``audit_dropped_writes()`` and ``audit_healthy()``. At shutdown the writer drains
-the queue and reports any losses through the ``rest_server`` logger.
+The background writer queues up to 1024 entries and has an 8 MiB retained
+entry-memory budget by default, including the entry being written. If either
+limit would be exceeded, the writer drops the entire new entry, including
+any fault cascade. The HTTP response is unaffected.
+
+The full ``GET /api/v1/health`` response includes live ``x-medkit-audit``
+statistics when auditing is enabled and ``record_for`` is ``write`` or ``all``.
+The ``dropped`` total includes queue pressure, oversized entries, and failed
+writes. The ``healthy`` flag starts true and stays false after the first failed
+write until the gateway restarts. Queue pressure alone leaves it true. Keep
+INFO enabled for the ``request_audit`` ROS logger to receive entries. Filtering
+that logger counts affected writes as failures.
+
+The gateway applies the health route's authorization policy when serving
+these statistics. Anonymous requests to an explicitly public health route
+receive the reduced health representation, including the headers derived
+from it for HEAD. At shutdown the writer drains the queue and reports any
+losses through the ``rest_server`` logger.
 
 Environment Variables
 ---------------------
