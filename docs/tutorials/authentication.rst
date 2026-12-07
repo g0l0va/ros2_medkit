@@ -16,7 +16,46 @@ For production deployments, you should enable authentication to:
 
 - Control who can access the API
 - Limit write operations to authorized users
-- Audit API access
+- Attribute API requests to verified callers when request auditing is enabled
+
+Gateway Request Auditing
+------------------------
+
+Request auditing is independent of authentication and is off by default.
+To enable it, add these parameters under the gateway node's
+``ros__parameters`` in its YAML file and restart the gateway:
+
+.. code-block:: yaml
+
+   audit:
+     enabled: true
+     record_for: write
+     exclude_paths: ["/api/v1/health", "/api/v1/docs/**"]
+
+``record_for`` accepts ``none``, ``write`` (the default, covering POST, PUT, PATCH
+and DELETE), and ``all``. Exclusions match the request path exactly or with
+``*`` for one path segment and ``**`` across segments. The default exclusion
+list is empty. Exclusions and audit modes have no effect on access control.
+
+The ``request_audit`` ROS logger emits one JSON entry at INFO for each selected
+response. Entries include the method, path and final HTTP status, including
+rejections. The ``response_time_unix_ms`` field stores milliseconds since the
+Unix epoch at response time, so fault codes and timestamps can correlate gateway
+events with fault-manager transitions even when the background writer is delayed.
+Entries include the subject (``sub``) and role when an access token verifies the
+caller. The OAuth authorize, refresh, and revoke entries omit these fields
+because those operations authenticate via client credentials. Handlers and plugins
+can read verified bearer identities through their request's ``caller()`` accessor.
+Entries omit headers, query strings and request bodies. Fault clears include
+``cleared_fault_codes`` for clears confirmed by the fault service and any
+``auto_cleared_codes`` reported by the fault service or plugin provider.
+
+The background writer buffers up to 1024 entries and drops new entries when
+the queue fills. Keep INFO enabled for ``request_audit`` to receive entries.
+Filtering that logger counts affected entries as dropped and marks the sink
+unhealthy. The REST server exposes the count and health through
+``audit_dropped_writes()`` and ``audit_healthy()``. At shutdown the writer drains
+the queue and reports any losses through the ``rest_server`` logger.
 
 Environment Variables
 ---------------------

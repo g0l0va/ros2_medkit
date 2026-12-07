@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "ros2_medkit_gateway/core/auth/auth_config.hpp"
 #include "ros2_medkit_gateway/core/version.hpp"
 
 namespace ros2_medkit_gateway {
@@ -30,6 +31,12 @@ struct ServerIdentity {
   std::string vendor_name{"ros2_medkit"};
   /// `version` on `GET /`, `vendor_info.version` and the OpenAPI document version.
   std::string server_version{kGatewayVersion};
+};
+
+struct AuditConfig {
+  bool enabled{false};
+  AuthRequirement record_for{AuthRequirement::WRITE};
+  std::vector<std::string> exclude_paths;
 };
 
 /// Raw configuration values the REST layer reads. Clamping happens where the value is used.
@@ -46,6 +53,7 @@ struct RestConfig : ServerIdentity {
   int64_t bind_wait_sec{70};
   /// Logger name the REST server reports its warnings under.
   std::string logger_name{"rest_server"};
+  AuditConfig audit;
 };
 
 /// Where uploaded bulk data goes and what a host accepts. The defaults are the node's `bulk_data.*` defaults.

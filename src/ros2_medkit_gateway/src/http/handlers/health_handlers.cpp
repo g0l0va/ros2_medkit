@@ -19,7 +19,6 @@
 
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_manager.hpp"
-#include "ros2_medkit_gateway/core/auth/auth_middleware.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_models.hpp"
 #include "ros2_medkit_gateway/core/data/topic_data_provider.hpp"
 #include "ros2_medkit_gateway/core/discovery/discovery_enums.hpp"
@@ -79,12 +78,7 @@ bool serves_reduced_body(const HandlerContext & ctx, const http::TypedRequest & 
   if (!manager->is_public_route("GET", req.path())) {
     return false;
   }
-  auto header = req.header("Authorization");
-  if (!header) {
-    return true;
-  }
-  auto token = AuthMiddleware::extract_bearer_token(*header);
-  return !token || !manager->validate_token(*token).valid;
+  return req.caller() == nullptr;
 }
 
 }  // namespace
