@@ -15,6 +15,7 @@
 #pragma once
 
 #include <memory>
+#include <regex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -117,7 +118,10 @@ class WriteOnlyAuthRequirementPolicy : public IAuthRequirementPolicy {
       return false;
     }
 
-    // Write operations require auth
+    return is_write_method(method);
+  }
+
+  static bool is_write_method(const std::string & method) {
     return method == "POST" || method == "PUT" || method == "DELETE" || method == "PATCH";
   }
 
@@ -160,6 +164,9 @@ class ConfigurableAuthRequirementPolicy : public IAuthRequirementPolicy {
    * @param path Path pattern (supports * and ** wildcards)
    */
   void add_public_path(const std::string & path);
+
+  /// Compile a path glob using the authentication policy's * and ** grammar.
+  static std::regex compile_path_pattern(const std::string & pattern);
 
  private:
   bool is_public_path(const std::string & path) const;

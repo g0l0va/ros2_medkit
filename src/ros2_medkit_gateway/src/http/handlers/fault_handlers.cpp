@@ -42,6 +42,7 @@
 #include "ros2_medkit_gateway/core/providers/fault_provider.hpp"
 #include "ros2_medkit_gateway/dto/faults.hpp"
 #include "ros2_medkit_gateway/dto/json_writer.hpp"
+#include "ros2_medkit_gateway/http/detail/request_context.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_support.hpp"
 
 namespace ros2_medkit_gateway {
@@ -50,6 +51,21 @@ namespace handlers {
 namespace {
 
 using json = nlohmann::json;
+
+void record_auto_clears(const json & result) noexcept {
+  if (!http::detail::request_context.audit) {
+    return;
+  }
+  const auto codes = result.find("auto_cleared_codes");
+  if (codes == result.end() || !codes->is_array()) {
+    return;
+  }
+  for (const auto & code : *codes) {
+    if (code.is_string()) {
+      http::detail::record_audit_auto_clear(code.get_ref<const std::string &>());
+    }
+  }
+}
 
 // =============================================================================
 // Typed-handler helpers
@@ -969,6 +985,7 @@ FaultHandlers::clear_fault(const http::TypedRequest & req) {
             return tl::make_unexpected(
                 make_plugin_error(result.error().http_status, result.error().message, json{{"entity_id", entity_id}}));
           }
+          record_auto_clears(result->content);
           return Outcome{std::move(*result)};
         } catch (const std::exception & e) {
           MEDKIT_LOG_ERROR(HandlerContext::logger(), "Plugin FaultProvider threw for entity '%s': %s",
@@ -1204,7 +1221,9 @@ FaultHandlers::clear_all_faults_global(const http::TypedRequest & req) {
         if (!clear_result.success) {
           MEDKIT_LOG_WARN(HandlerContext::logger(), "Failed to clear fault '%s': %s", code.c_str(),
                           clear_result.error_message.c_str());
+          continue;
         }
+        record_auto_clears(clear_result.data);
       }
     }
 

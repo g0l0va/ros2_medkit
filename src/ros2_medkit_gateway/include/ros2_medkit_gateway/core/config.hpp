@@ -32,6 +32,14 @@ struct ServerIdentity {
   std::string server_version{kGatewayVersion};
 };
 
+enum class AuditMode { kNone, kWrite, kAll };
+
+struct AuditConfig {
+  bool enabled{false};
+  AuditMode mode{AuditMode::kWrite};
+  std::vector<std::string> exclude_paths;
+};
+
 /// Raw configuration values the REST layer reads. Clamping happens where the value is used.
 /// A program that hosts the core sets the `ServerIdentity` fields to its own values.
 struct RestConfig : ServerIdentity {
@@ -46,6 +54,7 @@ struct RestConfig : ServerIdentity {
   int64_t bind_wait_sec{70};
   /// Logger name the REST server reports its warnings under.
   std::string logger_name{"rest_server"};
+  AuditConfig audit;
 };
 
 /// Where uploaded bulk data goes and what a host accepts. The defaults are the node's `bulk_data.*` defaults.
