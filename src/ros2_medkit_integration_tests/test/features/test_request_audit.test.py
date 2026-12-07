@@ -16,6 +16,7 @@
 """Check request audit records produced by real HTTP reads and writes."""
 
 import json
+import secrets
 import time
 import unittest
 
@@ -24,6 +25,7 @@ import launch_testing
 import launch_testing.actions
 import requests
 
+from ros2_medkit_test_utils.audit import request_audit_records
 from ros2_medkit_test_utils.constants import (
     ALLOWED_EXIT_CODES,
     API_BASE_PATH,
@@ -45,11 +47,17 @@ SETTINGS = {
         'audit.record_for': 'all',
         'audit.exclude_paths': ['/api/v1/health'],
     },
+    'default': {},
+    'filtered': {'audit.enabled': True, 'audit.record_for': 'write'},
 }
 PORTS = {mode: get_test_port(index) for index, mode in enumerate(SETTINGS)}
-CLIENTS = {'audit-admin': ('test-admin-secret', 'admin'),
-           'audit-viewer': ('test-viewer-secret', 'viewer')}
-LOG_PREFIX = 'request_audit '
+CLIENTS = {
+    'audit-admin': (secrets.token_urlsafe(24), 'admin'),
+    'audit-viewer': (secrets.token_urlsafe(24), 'viewer'),
+}
+AUDITED_MODES = ('write', 'all', 'filtered')
+DOWNLOAD_PATH = '/apps/audit-probe/bulk-data/rosbags/test/files/1'
+EARLY_QUERY_MARKER = 'audit-early-query-marker'
 
 
 def generate_test_description():
@@ -57,9 +65,11 @@ def generate_test_description():
         mode: create_gateway_node(
             port=PORTS[mode],
             name=f'gateway_audit_{mode}',
+            ros_arguments=['--log-level', 'gateway_audit_filtered.audit:=warn']
+            if mode == 'filtered' else None,
             extra_params={
                 'auth.enabled': True,
-                'auth.jwt_secret': 'local_test_jwt_secret_for_request_audit',
+                'auth.jwt_secret': secrets.token_urlsafe(32),
                 'auth.require_auth_for': 'write',
                 'auth.clients': [
                     f'{client_id}:{secret}:{role}'
@@ -80,17 +90,19 @@ def _url(mode, path):
     return f'http://127.0.0.1:{PORTS[mode]}{API_BASE_PATH}{path}'
 
 
-def _wait_for_settings(mode):
+def _wait_for_settings(mode, expected_audit=None):
     deadline = time.monotonic() + 25 * get_time_scale()
     while time.monotonic() < deadline:
         try:
             response = requests.get(_url(mode, '/health'), timeout=2)
             if response.ok:
-                return response.json()
+                health = response.json()
+                if expected_audit is None or health.get('x-medkit-audit') == expected_audit:
+                    return health
         except requests.RequestException:
             pass
         time.sleep(0.1)
-    raise AssertionError(f'Gateway {mode} did not become ready')
+    raise AssertionError(f'Gateway {mode} did not report expected health: {expected_audit}')
 
 
 def _token(session, mode, client_id):
@@ -102,14 +114,6 @@ def _token(session, mode, client_id):
     }, timeout=5)
     response.raise_for_status()
     return response.json()['access_token']
-
-
-def _records(proc_output, node):
-    log = ''.join(chunk.text.decode(errors='replace') for chunk in proc_output[node])
-    return [
-        json.loads(line.split(LOG_PREFIX, 1)[1])
-        for line in log.splitlines() if LOG_PREFIX in line
-    ]
 
 
 def _write_probe(session, mode, token, path='/apps/missing-audit-probe/configurations/probe'):
@@ -134,9 +138,14 @@ class TestRequestAudit(unittest.TestCase):
         for mode in SETTINGS:
             with self.subTest(mode=mode), requests.Session() as session:
                 health = _wait_for_settings(mode)
-                self.assertEqual('x-medkit-audit' in health, mode in ('write', 'all'))
+                self.assertEqual('x-medkit-audit' in health, mode in AUDITED_MODES)
                 if 'x-medkit-audit' in health:
                     self.assertEqual(health['x-medkit-audit'], {'healthy': True, 'dropped': 0})
+
+                if mode == 'filtered':
+                    self.assertEqual(_write_probe(session, mode, 'invalid').status_code, 401)
+                    _wait_for_settings(mode, expected_audit={'healthy': False, 'dropped': 1})
+                    continue
 
                 admin = _token(session, mode, 'audit-admin')
                 if mode == 'write':
@@ -161,6 +170,13 @@ class TestRequestAudit(unittest.TestCase):
                         timeout=5,
                     ).status_code, 200)
                     session.get(_url(mode, '/docs/apps'), timeout=5)
+                    headers = {'Authorization': f'Bearer {admin}', 'Range': 'bytes=invalid'}
+                    for path in (DOWNLOAD_PATH, '/docs/apps'):
+                        response = session.get(
+                            _url(mode, path), headers=headers,
+                            params={'probe': EARLY_QUERY_MARKER}, timeout=5,
+                        )
+                        self.assertEqual(response.status_code, 416)
 
 
 @launch_testing.post_shutdown_test()
@@ -171,8 +187,8 @@ class TestAuditRecords(unittest.TestCase):
                 launch_testing.asserts.assertExitCodes(
                     proc_info, process=node, allowable_exit_codes=ALLOWED_EXIT_CODES,
                 )
-                records = _records(proc_output, node)
-                if mode in ('none', 'disabled'):
+                records = request_audit_records(proc_output, node)
+                if mode not in ('write', 'all'):
                     self.assertEqual(records, [])
                     continue
                 methods = {record['method'] for record in records}
@@ -187,10 +203,18 @@ class TestAuditRecords(unittest.TestCase):
                     self.assertEqual(writes[1]['caller'],
                                      {'sub': 'audit-viewer', 'role': 'viewer'})
                     self.assertEqual(writes[1]['status'], 403)
-                    reads = [(record['path'], record['caller']) for record in records
-                             if record['method'] == 'GET']
+                    reads = [
+                        (record['path'], record['status'], record['caller'])
+                        for record in records if record['method'] == 'GET'
+                    ]
                     self.assertEqual(reads, [
-                        ('/api/v1/apps', None),
-                        ('/api/v1/version-info', {'sub': 'audit-admin', 'role': 'admin'}),
-                        ('/api/v1/version-info', None),
+                        ('/api/v1/apps', 200, None),
+                        ('/api/v1/version-info', 200, {'sub': 'audit-admin', 'role': 'admin'}),
+                        ('/api/v1/version-info', 200, None),
+                        (f'{API_BASE_PATH}{DOWNLOAD_PATH}', 416, None),
                     ])
+                    early_record = next(record for record in records if record['status'] == 416)
+                    self.assertEqual(set(early_record), {
+                        'timestamp_ns', 'method', 'path', 'status', 'caller',
+                    })
+                    self.assertNotIn(EARLY_QUERY_MARKER, json.dumps(early_record))

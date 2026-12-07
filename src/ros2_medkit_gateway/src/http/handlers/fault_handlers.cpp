@@ -1085,7 +1085,9 @@ http::Result<http::NoContent> FaultHandlers::clear_all_faults(const http::TypedR
               auto clear_result = fault_prov->clear_fault(entity_id, code);
               if (!clear_result) {
                 failed_codes.push_back(code);
+                continue;
               }
+              record_auto_clears(clear_result->content);
             }
             if (!failed_codes.empty()) {
               return tl::make_unexpected(

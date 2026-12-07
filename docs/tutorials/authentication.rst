@@ -46,13 +46,15 @@ token can identify a caller on an open route. An invalid optional token
 does not make the route private. Audit records omit headers, credentials,
 request bodies and query strings. When a fault clear reports automatically
 cleared faults, the entry includes up to 32 of those codes and indicates
-whether the list was truncated.
+whether the list was truncated. The gateway also records early responses when
+the HTTP transport has parsed the API method and path.
 
 The queue holds up to 1024 pending records and drops new records if it fills.
 Check ``x-medkit-audit.dropped`` on the full ``GET /api/v1/health``
-response. It counts queue overflows and sink failures since startup.
-``x-medkit-audit.healthy`` is false once any record is lost. Configure
-the ROS log level and retention for the audit logger at deployment.
+response. It counts losses detected by the gateway since startup, including
+queue overflows, sink failures and records filtered by the audit logger's INFO
+level. ``x-medkit-audit.healthy`` is false once a loss is counted. Configure the
+ROS log level and retention for the audit logger at deployment.
 
 Environment Variables
 ---------------------

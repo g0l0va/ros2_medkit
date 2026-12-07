@@ -32,12 +32,13 @@ class BlockedSink final : public RequestAuditSink {
     : writing_(writing), release_(std::move(release)), paths_(paths) {
   }
 
-  void write(const RequestAuditEvent & event) override {
+  bool write(const RequestAuditEvent & event) override {
     if (paths_.empty()) {
       writing_.set_value();
       release_.wait();
     }
     paths_.push_back(event.path);
+    return true;
   }
 
  private:
@@ -59,8 +60,9 @@ TEST(RequestAudit, BoundedQueueDropsNewRecordsAndDrainsInOrder) {
     for (size_t i = 0; i < burst_size; ++i) {
       audit.complete("PUT", "/burst/" + std::to_string(i), 200, nullptr, {}, false);
     }
-    EXPECT_GT(audit.dropped(), 0u);
-    EXPECT_FALSE(audit.healthy());
+    const auto health = audit.health();
+    EXPECT_GT(health.dropped, 0u);
+    EXPECT_FALSE(health.healthy);
     release.set_value();
   }
 
@@ -74,7 +76,7 @@ TEST(RequestAudit, BoundedQueueDropsNewRecordsAndDrainsInOrder) {
 
 class FailingSink final : public RequestAuditSink {
  public:
-  void write(const RequestAuditEvent &) override {
+  bool write(const RequestAuditEvent &) override {
     throw std::runtime_error("audit write failure");
   }
 };
@@ -84,11 +86,12 @@ TEST(RequestAudit, SinkFailureCountsAsDroppedAndIsVisibleInHealth) {
   audit.complete("PUT", "/test", 200, nullptr, {}, false);
 
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (audit.healthy() && std::chrono::steady_clock::now() < deadline) {
+  while (audit.health().healthy && std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
-  EXPECT_EQ(audit.dropped(), 1u);
-  EXPECT_FALSE(audit.healthy());
+  const auto health = audit.health();
+  EXPECT_EQ(health.dropped, 1u);
+  EXPECT_FALSE(health.healthy);
 }
 
 }  // namespace

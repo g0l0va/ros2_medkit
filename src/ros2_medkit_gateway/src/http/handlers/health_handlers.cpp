@@ -102,7 +102,8 @@ http::Result<dto::Health> HealthHandlers::get_health(const http::TypedRequest & 
     }
 
     if (audit_) {
-      response.x_medkit_audit = dto::AuditHealth{audit_->healthy(), audit_->dropped()};
+      const auto health = audit_->health();
+      response.x_medkit_audit = dto::AuditHealth{health.healthy, health.dropped};
     }
 
     // Operator-actionable warnings the gateway flags without taking itself

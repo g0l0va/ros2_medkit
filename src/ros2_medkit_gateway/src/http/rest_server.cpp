@@ -356,16 +356,19 @@ void RESTServer::setup_pre_routing_handler() {
     return httplib::Server::HandlerResponse::Handled;
   };
 
+  const auto should_audit = [this](const httplib::Request & req) {
+    static const std::string api_prefix = std::string(API_BASE_PATH) + "/";
+    return request_audit_ && (req.path == API_BASE_PATH || req.path.compare(0, api_prefix.size(), api_prefix) == 0) &&
+           request_audit_->matches(req.method, req.path);
+  };
+
   // Set up pre-routing handler for CORS and Authentication
   // This handler runs before any route handler
-  srv->set_pre_routing_handler([this, handled](const httplib::Request & req, httplib::Response & res) {
+  srv->set_pre_routing_handler([this, handled, should_audit](const httplib::Request & req, httplib::Response & res) {
     auto & context = http::detail::request_context;
     context = {};
     context.request = &req;
-    static const std::string api_prefix = std::string(API_BASE_PATH) + "/";
-    context.audit = request_audit_ &&
-                    (req.path == API_BASE_PATH || req.path.compare(0, api_prefix.size(), api_prefix) == 0) &&
-                    request_audit_->matches(req.method, req.path);
+    context.audit = should_audit(req);
 
     // 1. Handle CORS (existing logic)
     if (cors_config_.enabled) {
@@ -447,9 +450,13 @@ void RESTServer::setup_pre_routing_handler() {
 
   // cpp-httplib has chosen the response status here and has yet to send the
   // body, so long-lived streams do not delay audit records.
-  srv->set_post_routing_handler([this](const httplib::Request & req, const httplib::Response & res) {
+  srv->set_post_routing_handler([this, should_audit](const httplib::Request & req, const httplib::Response & res) {
     auto context = std::exchange(http::detail::request_context, {});
-    if (context.request == &req && context.audit) {
+    if (context.request != &req) {
+      context = {};
+      context.audit = should_audit(req);
+    }
+    if (context.audit) {
       request_audit_->complete(req.method, req.path, res.status, context.caller ? &*context.caller : nullptr,
                                std::move(context.auto_cleared_codes), context.auto_cleared_codes_truncated);
     }

@@ -47,7 +47,8 @@ import requests
 from ros2_medkit_msgs.msg import Fault
 from ros2_medkit_msgs.srv import ReportFault
 
-from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES
+from ros2_medkit_test_utils.audit import request_audit_records
+from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, API_BASE_PATH
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_test_launch
 
@@ -84,6 +85,7 @@ def generate_test_description():
             'snapshots.timeout_sec': 5.0,
         },
         gateway_params={
+            'audit.enabled': True,
             'plugins': ['test_data_provider', 'test_route_data'],
             'plugins.test_data_provider.path':
                 _get_plugin_path('libtest_data_provider_plugin.so'),
@@ -176,6 +178,9 @@ class TestEntityFreezeFrame(GatewayTestCase):
         x_medkit = frame.get('x-medkit', {})
         self.assertIn('full_data', x_medkit)
         self.assertIn('captured_at', x_medkit)
+
+        result = requests.delete(f'{self.BASE_URL}/apps/{PLUGIN_APP}/faults', timeout=5)
+        self.assertEqual(result.status_code, 204, result.text)
 
     def test_route_only_plugin_fault_carries_entity_values(self):
         """Freeze-frame a commercial-bridge-shaped plugin entity.
@@ -277,6 +282,14 @@ class TestEntityFreezeFrame(GatewayTestCase):
 
 @launch_testing.post_shutdown_test()
 class TestShutdown(unittest.TestCase):
+
+    def test_plugin_bulk_clear_audit(self, proc_output, gateway_node):
+        records = request_audit_records(proc_output, gateway_node)
+        bulk_clears = [record for record in records if record['method'] == 'DELETE'
+                       and record['path'] == f'{API_BASE_PATH}/apps/{PLUGIN_APP}/faults']
+        self.assertEqual(len(bulk_clears), 1)
+        self.assertEqual(bulk_clears[0]['status'], 204)
+        self.assertEqual(bulk_clears[0]['auto_cleared_codes'], ['PLC_OVERPRESSURE_SYMPTOM'])
 
     def test_exit_codes(self, proc_info):
         """Check all processes exited cleanly (SIGTERM allowed)."""

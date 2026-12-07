@@ -44,20 +44,25 @@ struct RequestAuditEvent {
 class RequestAuditSink {
  public:
   virtual ~RequestAuditSink() = default;
-  virtual void write(const RequestAuditEvent & event) = 0;
+  /// Return false if the sink did not accept the event. Sink errors may throw.
+  virtual bool write(const RequestAuditEvent & event) = 0;
 };
 
 /// Bounded, single-writer audit queue. No sink I/O runs on HTTP workers.
 class RequestAudit {
  public:
+  struct Health {
+    bool healthy;
+    uint64_t dropped;
+  };
+
   RequestAudit(const AuditConfig & config, std::unique_ptr<RequestAuditSink> sink);
   ~RequestAudit();
 
   bool matches(const std::string & method, const std::string & path) const noexcept;
   void complete(const std::string & method, const std::string & path, int status, const CallerIdentity * caller,
                 std::vector<std::string> auto_cleared_codes, bool auto_cleared_codes_truncated) noexcept;
-  uint64_t dropped() const noexcept;
-  bool healthy() const noexcept;
+  Health health() const noexcept;
 
  private:
   void write_pending();

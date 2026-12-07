@@ -31,7 +31,11 @@ class LogAuditSink final : public RequestAuditSink {
   explicit LogAuditSink(const std::string & logger_name) : logger_(logger_name + ".audit") {
   }
 
-  void write(const RequestAuditEvent & event) override {
+  bool write(const RequestAuditEvent & event) override {
+    if (!logger_.enabled(log::Level::kInfo)) {
+      return false;
+    }
+
     nlohmann::json record = {{"timestamp_ns", event.timestamp_ns},
                              {"method", event.method},
                              {"path", event.path},
@@ -47,7 +51,8 @@ class LogAuditSink final : public RequestAuditSink {
 
     // Escape control characters and replace incomplete UTF-8 after truncation.
     const std::string line = record.dump(-1, ' ', true, nlohmann::json::error_handler_t::replace);
-    MEDKIT_LOG_INFO(logger_, "request_audit %s", line.c_str());
+    log::detail::emit(logger_, log::Level::kInfo, {__FILE__, __func__, __LINE__}, "request_audit %s", line.c_str());
+    return true;
   }
 
  private:
@@ -135,12 +140,9 @@ void RequestAudit::complete(const std::string & method, const std::string & path
   }
 }
 
-uint64_t RequestAudit::dropped() const noexcept {
-  return dropped_.load(std::memory_order_relaxed);
-}
-
-bool RequestAudit::healthy() const noexcept {
-  return dropped() == 0;
+RequestAudit::Health RequestAudit::health() const noexcept {
+  const auto dropped = dropped_.load(std::memory_order_relaxed);
+  return {dropped == 0, dropped};
 }
 
 void RequestAudit::write_pending() {
@@ -158,7 +160,9 @@ void RequestAudit::write_pending() {
       queue_.pop_front();
     }
     try {
-      sink_->write(event);
+      if (!sink_->write(event)) {
+        ++dropped_;
+      }
     } catch (...) {
       ++dropped_;
     }
