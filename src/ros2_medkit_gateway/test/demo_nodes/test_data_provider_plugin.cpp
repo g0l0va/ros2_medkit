@@ -62,7 +62,7 @@ using namespace ros2_medkit_gateway;
 class TestDataProviderPlugin : public GatewayPlugin,
                                public IntrospectionProvider,
                                public DataProvider,
-                               public FaultProvider {
+                               public ManagerBackedFaultProvider {
  public:
   static constexpr const char * kAppId = "test_plc_app";
   static constexpr const char * kEveryChangeCondition = "x-test-every-change";
@@ -210,6 +210,10 @@ class TestDataProviderPlugin : public GatewayPlugin,
     nlohmann::json items = nlohmann::json::array();
     if (ctx_ != nullptr) {
       auto faults = ctx_->list_entity_faults(own_entity_type(entity_id), entity_id);
+      if (faults.is_object() && faults.contains("error_code")) {
+        return tl::make_unexpected(
+            FaultProviderErrorInfo{FaultProviderError::TransportError, "Fault storage unavailable", 503});
+      }
       if (faults.is_array()) {
         for (const auto & f : faults) {
           items.push_back({{"code", f.value("fault_code", "")},
