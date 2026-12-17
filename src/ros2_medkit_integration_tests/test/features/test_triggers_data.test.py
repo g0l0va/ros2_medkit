@@ -43,6 +43,7 @@ from ros2_medkit_test_utils.constants import (
 )
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node, create_test_launch
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 
 PORT_TRIGGERS_OFF = get_test_port(1)
@@ -327,6 +328,26 @@ class TestTriggersData(GatewayTestCase):
 
     def _read_stream_lines(self, events_url, headers, want_data_lines):
         """Read the stream's lines until want_data_lines `data:` lines arrived."""
+        def slot_available():
+            with requests.get(f'{self.BASE_URL}/health', timeout=5) as response:
+                self.assertEqual(response.status_code, 200, response.text)
+                body = response.json()
+            self.assertIsInstance(body, dict, body)
+            sse = body.get('x-medkit-sse')
+            self.assertIsInstance(sse, dict, body)
+            connected = sse.get('connected_clients')
+            capacity = sse.get('max_clients')
+            self.assertIs(type(connected), int, sse)
+            self.assertIs(type(capacity), int, sse)
+            self.assertGreaterEqual(connected, 0, sse)
+            self.assertGreater(capacity, 0, sse)
+            self.assertLessEqual(connected, capacity, sse)
+            return connected < capacity
+
+        # Client close need not release the server slot until its next write.
+        # Allow overlap immediately when any slot is free; do not require idle.
+        wait_until(slot_available, timeout=20,
+                   message='No SSE client slot available before stream connection')
         lines = []
         data_lines = 0
         with requests.get(events_url, headers=headers, stream=True,

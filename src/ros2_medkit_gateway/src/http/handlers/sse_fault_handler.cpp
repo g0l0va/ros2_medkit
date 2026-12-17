@@ -34,6 +34,7 @@
 #include "ros2_medkit_gateway/core/aggregation/peer_ids.hpp"
 #include "ros2_medkit_gateway/core/aggregation/peer_json.hpp"
 #include "ros2_medkit_gateway/core/faults/fault_json.hpp"
+#include "ros2_medkit_gateway/core/faults/fault_scope.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
 #include "ros2_medkit_gateway/core/http/stream_ids.hpp"
@@ -333,13 +334,14 @@ void SSEFaultHandler::on_peer_event(const StreamEvent & event) {
     payload["x-medkit"] = nlohmann::json::object();
   }
   auto & attribution = payload["x-medkit"];
-  // The peer names that entity by its own ID (`entity_type` is the collection,
-  // `apps`), and a stream consumer addresses it here:
-  // /{entity_type}/{entity_id}/bulk-data/rosbags/{fault_code}. An App the merge
-  // renamed is the local namesake here under the peer's ID, so the ID is named
-  // by the one served here, and one the merge dropped, or the peer never
-  // declared, is taken out of the attribution: the event still says which peer
-  // raised it. Read against the newest index; an event belongs to no request.
+  // The peer names the entity by its own ID in the `apps` or `components`
+  // collection. Remap that ID to the one served here, or remove the entity
+  // hint if the merge dropped it or the peer never declared it. Attribution
+  // still retains the peer name. Recording lookup at
+  // /{entity_type}/{entity_id}/bulk-data/rosbags/{fault_code} remains subject
+  // to the usual reporting scope: multi-reporter faults may require a broader
+  // scope containing every reporter. Read against the newest index; an event
+  // belongs to no request.
   if (attribution.contains("entity_id") && attribution["entity_id"].is_string()) {
     const std::string peer_id = attribution["entity_id"].get<std::string>();
     const std::string collection = attribution.contains("entity_type") && attribution["entity_type"].is_string()
@@ -817,15 +819,11 @@ std::string SSEFaultHandler::format_sse_event(const QueuedEvent & queued) {
     json_event["auto_cleared_codes"] = queued.event.auto_cleared_codes;
   }
 
-  // SOVD payload extension: nest ``entity_type`` / ``entity_id`` under the
-  // ``x-medkit`` response-extension object so global-stream consumers can
-  // hit ``/{entity_type}/{entity_id}/bulk-data/rosbags/{fault_code}``
-  // directly instead of HEAD-probing every entity. That address is a
-  // compatibility one since #620 - bags are keyed by recording id now - and
-  // serves the fault's newest recording, which is what a stream consumer
-  // reacting to the event it just received wants. Flat ``x-medkit-*``
-  // names are reserved for endpoint paths (``/x-medkit-graph``) and error
-  // codes, not payload fields.
+  // SOVD payload extension: identify the first reporter's fault scope. The
+  // compatibility /bulk-data/rosbags/<fault_code> route serves the newest
+  // recording only when that scope permits access; mixed child reporters may
+  // require a broader scope. Flat x-medkit-* names are reserved for endpoint
+  // paths and error codes, not payload fields.
   if (queued.entity) {
     json_event["x-medkit"] = {{"entity_type", queued.entity->type}, {"entity_id", queued.entity->id}};
   }
@@ -843,10 +841,9 @@ SSEFaultHandler::resolve_entity_context(const fd::FaultRecord & fault) const {
   if (fault.reporting_sources.empty()) {
     return std::nullopt;
   }
-  // reporting_sources is a set; debounced faults can carry several co-reporters
-  // (e.g. node_a and node_b raising the same fault_code). .front() picks the
-  // lexicographically-first FQN, not a defined owner - any co-reporter's
-  // rosbag is fetchable, so this remains a valid hint, just not authoritative.
+  // Debounced faults can carry several co-reporters. The first reporting
+  // source is a best-effort entity hint, not an authoritative recording owner:
+  // mixed child sources may require a broader scope containing every reporter.
   const auto & raw_fqn = fault.reporting_sources.front();
   if (raw_fqn.empty()) {
     return std::nullopt;
@@ -854,52 +851,11 @@ SSEFaultHandler::resolve_entity_context(const fd::FaultRecord & fault) const {
 
   const auto & cache = ctx_.services().entity_cache();
 
-  // Manifest / hybrid mode: the linking step populated node_to_app with the
-  // ROS FQN -> manifest app id mapping. Try both FQN forms (with and without
-  // the leading '/'), mirroring gateway_node's node_resolver lambda.
-  std::string entity_id = cache.resolve_node_to_app(raw_fqn);
-  if (entity_id.empty() && raw_fqn.front() == '/') {
-    entity_id = cache.resolve_node_to_app(raw_fqn.substr(1));
-  }
-
-  // Runtime fallback: synthetic apps are created with id = ROS node name
-  // (the FQN's last segment) when there is no namespace collision, or
-  // ``<ns_prefix>_<name>`` (slashes in the namespace replaced with '_') when
-  // multiple nodes share the same name. See ros2_runtime_introspection.cpp.
-  // Only accept a candidate that actually exists as an App in the cache so
-  // we never point consumers at a 404.
-  if (entity_id.empty()) {
-    auto last_slash = raw_fqn.rfind('/');
-    auto name = (last_slash != std::string::npos) ? raw_fqn.substr(last_slash + 1) : raw_fqn;
-    if (!name.empty() && cache.has_app(name)) {
-      entity_id = std::move(name);
-    } else if (last_slash != std::string::npos && last_slash > 0) {
-      // Try the collision-disambiguated form: ns prefix (sans leading '/'),
-      // slashes replaced with '_', then '_' + name.
-      auto ns_prefix = raw_fqn.substr(1, last_slash - 1);
-      std::replace(ns_prefix.begin(), ns_prefix.end(), '/', '_');
-      auto namespaced = ns_prefix + "_" + name;
-      if (cache.has_app(namespaced)) {
-        entity_id = std::move(namespaced);
-      }
-    }
-  }
-
-  if (entity_id.empty()) {
-    MEDKIT_LOG_DEBUG(HandlerContext::logger(),
-                     "SSE fault event: no entity match for reporting source '%s' (fault_code='%s'); "
-                     "omitting x-medkit extension",
-                     raw_fqn.c_str(), fault.fault_code.c_str());
+  const auto owners = cache.resolve_reporting_entities(raw_fqn);
+  if (owners.size() != 1) {
     return std::nullopt;
   }
-
-  // entity_type is hardcoded "apps" because apps are the leaf reporters in
-  // SOVD - reporting_sources always carries ROS node FQNs which map to apps.
-  // Components own faults transitively via their hosted apps; consumers can
-  // walk up the hierarchy via /apps/<id> -> belongs_to if they need the
-  // owning component. Manifest-only components without a bound node have no
-  // FQN match here and fall back to plain discovery - by design.
-  return EntityContext{"apps", std::move(entity_id)};
+  return EntityContext{owners.front().type == SovdEntityType::APP ? "apps" : "components", owners.front().id};
 }
 
 }  // namespace handlers

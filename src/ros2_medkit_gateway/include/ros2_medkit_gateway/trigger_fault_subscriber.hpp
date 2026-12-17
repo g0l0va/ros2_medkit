@@ -56,6 +56,9 @@ class TriggerFaultSubscriber {
   /// Write-once: call it before the ROS executor starts spinning.
   void set_entity_types_resolver(EntityTypesFn entity_types);
 
+  /// Set direct source ownership before the executor starts spinning.
+  void set_source_resolver(TriggerFaultFeed::SourceResolver resolver);
+
   ~TriggerFaultSubscriber() = default;
   TriggerFaultSubscriber(const TriggerFaultSubscriber &) = delete;
   TriggerFaultSubscriber & operator=(const TriggerFaultSubscriber &) = delete;

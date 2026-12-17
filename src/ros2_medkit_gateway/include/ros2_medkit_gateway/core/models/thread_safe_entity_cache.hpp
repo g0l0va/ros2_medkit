@@ -37,6 +37,10 @@
 
 namespace ros2_medkit_gateway {
 
+namespace faults {
+struct ReportingEntity;
+}
+
 /**
  * @brief Reference to an entity in the cache
  *
@@ -312,6 +316,14 @@ class ThreadSafeEntityCache {
   /// Copies only live entities and maps, not the writer's reserved storage or
   /// reconcile scratch space. Its storage statistics describe the copy.
   [[nodiscard]] std::unique_ptr<const ThreadSafeEntityCache> snapshot() const;
+
+  /// Resolve direct owners using the same sources as scoped GET, including
+  /// path-boundary descendants of the closest known source. Explicit node mappings
+  /// take precedence over inferred ROS bindings at the same path only while the mapped app owns that binding.
+  /// Multiple owners remain ambiguous; aggregate containers
+  /// are excluded.
+  /// Uses one read lock without copying entities.
+  std::vector<faults::ReportingEntity> resolve_reporting_entities(const std::string & source) const;
 
   // --- List all entities (returns copy) ---
   std::vector<Area> get_areas() const;
@@ -659,6 +671,9 @@ class ThreadSafeEntityCache {
   // Node FQN -> app entity ID mapping from linking result (for trigger entity resolution)
   FlatHashMap<std::string, std::string> node_to_app_;
 
+  // Nonexternal effective FQN -> all owning app slots, rebuilt when apps change.
+  FlatHashMap<std::string, std::vector<uint32_t>> reporting_apps_;
+
   // Reconcile scratch buffers (reserved alongside the stores). seen_ marks which
   // live slots were re-seen during a reconcile pass; dead_ids_ collects ids of
   // slots to free (collected before mutating to avoid invalidating iteration);
@@ -681,6 +696,7 @@ class ThreadSafeEntityCache {
   // operation indexes are rebuilt wholesale (cheap, slot-based) after a change.
   void rebuild_relationship_indexes();
   void rebuild_operation_index();
+  void rebuild_reporting_index();
 
   /// In-place incremental reconcile of one store against `incoming` (move-from).
   /// Reuses `store`/`index`: only allocates/frees slots that actually change.

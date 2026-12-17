@@ -54,6 +54,8 @@ using namespace ros2_medkit_gateway;
  * sit on a manifest Component of its own id. It registers the trigger condition
  * x-test-every-change, which fires on every evaluation, also of an unchanged
  * value: a trigger with it gets one event per change it matches.
+ * An optional `second_app_id` adds another external App hosted on the
+ * manifest Component with that same id, for isolated shared-id fault tests.
  *
  * With `record_fault_changes: true` it subscribes to the "faults" changes of
  * the notifier with a filter without a type and one per App, Component and
@@ -75,6 +77,7 @@ class TestDataProviderPlugin : public GatewayPlugin,
     cross_type_duplicate_ = config.value("cross_type_duplicate", false);
     app_id_ = config.value("app_id", std::string(kAppId));
     app_component_id_ = config.value("app_component_id", std::string("test_plc"));
+    second_app_id_ = config.value("second_app_id", std::string{});
     record_fault_changes_ = config.value("record_fault_changes", false);
   }
 
@@ -139,6 +142,17 @@ class TestDataProviderPlugin : public GatewayPlugin,
     app.is_online = true;
     app.source = "plugin";
     result.new_entities.apps.push_back(std::move(app));
+
+    if (!second_app_id_.empty()) {
+      App second_app;
+      second_app.id = second_app_id_;
+      second_app.name = "Second Test PLC Process";
+      second_app.component_id = second_app_id_;
+      second_app.external = true;
+      second_app.is_online = true;
+      second_app.source = "plugin";
+      result.new_entities.apps.push_back(std::move(second_app));
+    }
 
     if (ctx_ != nullptr) {
       ctx_->register_entity_capability(SovdEntityType::APP, app_id_, "x-test-plc-typed");
@@ -315,6 +329,7 @@ class TestDataProviderPlugin : public GatewayPlugin,
   bool cross_type_duplicate_{false};
   std::string app_id_{kAppId};
   std::string app_component_id_{"test_plc"};
+  std::string second_app_id_;
   bool record_fault_changes_{false};
   /// Guards notifier_ and fault_subscriptions_.
   std::mutex subscribe_mutex_;

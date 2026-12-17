@@ -35,6 +35,8 @@
 #include "ros2_medkit_gateway/core/aggregation/peer_id_index.hpp"
 #include "ros2_medkit_gateway/core/config.hpp"
 #include "ros2_medkit_gateway/core/discovery/models/app.hpp"
+#include "ros2_medkit_gateway/core/faults/fault_scope.hpp"
+#include "ros2_medkit_gateway/core/faults/trigger_fault_feed.hpp"
 #include "ros2_medkit_gateway/core/http/sse_client_tracker.hpp"
 #include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
 #include "ros2_medkit_gateway/fault_manager_paths.hpp"
@@ -935,8 +937,8 @@ TEST_F(SSEFaultHandlerTest, NonPositiveKeepaliveOverrideLogsWarning) {
 }
 
 TEST_F(SSEFaultHandlerTest, StreamOmitsXMedkitWhenNoMatchingApp) {
-  // Empty cache: reporting source ("/apps/temp_sensor") has no manifest mapping
-  // and no App with id "temp_sensor" exists in runtime cache, so the
+  // Empty cache: reporting source ("/apps/temp_sensor") has no matching binding
+  // or explicit mapping, so the
   // ``x-medkit`` payload extension is not emitted (consumer falls back to
   // discovery).
   enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "NO_OWNER", 10));
@@ -954,10 +956,8 @@ TEST_F(SSEFaultHandlerTest, StreamOmitsXMedkitWhenNoMatchingApp) {
 }
 
 TEST_F(SSEFaultHandlerTest, StreamEmitsXMedkitForRuntimeApp) {
-  // Runtime_only fallback: synthetic App with id matching the reporting
-  // source's last segment exists in the cache, so the ``x-medkit`` payload
-  // extension points consumers straight at
-  // /apps/temp_sensor/bulk-data/rosbags/<fault_code>.
+  // The runtime App's bound_fqn matches the reporting source, so the
+  // x-medkit entity hint identifies its fault scope.
   App app;
   app.id = "temp_sensor";
   app.name = "temp_sensor";
@@ -1016,12 +1016,8 @@ TEST_F(SSEFaultHandlerTest, StreamEmitsXMedkitForManifestApp) {
 }
 
 TEST_F(SSEFaultHandlerTest, StreamPrefersManifestMatchOverRuntimeFallback) {
-  // Manifest match must win over the runtime heuristic when both could apply
-  // to the same FQN. Seed both: (1) a manifest node_to_app entry mapping
-  // "/bridge/diagnostic_bridge" -> "manifest-bridge", and (2) a runtime-style
-  // App whose id matches the FQN's last segment ("diagnostic_bridge"). The
-  // resolver tries manifest first - if anyone ever flips the ordering, the
-  // x-medkit emits the runtime id and this test catches it.
+  // Both Apps bind to the same FQN. The explicit node_to_app mapping selects
+  // manifest-bridge over the otherwise ambiguous inferred binding owners.
   App manifest_app;
   manifest_app.id = "manifest-bridge";
   manifest_app.name = "diagnostic_bridge";
@@ -1123,8 +1119,8 @@ TEST_F(SSEFaultHandlerTest, StreamResolvesManifestFqnWithoutLeadingSlash) {
 
 TEST_F(SSEFaultHandlerTest, StreamResolvesRuntimeCollisionRenamedApp) {
   // Runtime discovery renames collision-prone nodes to <ns_prefix>_<name>
-  // (see ros2_runtime_introspection.cpp). The fallback must also try this
-  // form so faults from those apps still get a usable x-medkit context.
+  // (see ros2_runtime_introspection.cpp). Resolution uses the App's bound_fqn
+  // and returns its cached id without reconstructing the naming convention.
   App app;
   app.id = "bridge_diagnostic_bridge";
   app.name = "diagnostic_bridge";
@@ -1470,4 +1466,309 @@ TEST_F(SSEFaultHandlerTest, TwoHandlersShareOneSource) {
   EXPECT_TRUE(spin_until([&] {
     return handler_->events_received() > after_reset;
   })) << "first handler stopped receiving once the second was destroyed";
+}
+
+TEST_F(SSEFaultHandlerTest, ReportingSourcesAgreeWithScopedFaults) {
+  using namespace ros2_medkit_gateway;
+  auto & cache = const_cast<ThreadSafeEntityCache &>(node_->get_thread_safe_cache());
+  Component plc;
+  plc.id = "plc";
+  plc.external = true;
+  App external;
+  external.id = "plugin_dev";
+  external.external = true;
+  App a;
+  a.id = "a_camera";
+  a.bound_fqn = "/a/camera";
+  App b;
+  b.id = "b_camera";
+  b.bound_fqn = "/b/camera";
+  App shared;
+  shared.id = "plc";
+  shared.bound_fqn = "/ros/plc";
+  App manifest;
+  manifest.id = "engine-temp-sensor";
+  manifest.ros_binding = App::RosBinding{};
+  manifest.ros_binding->node_name = "temp_sensor";
+  manifest.ros_binding->namespace_pattern = "/powertrain/engine";
+  cache.update_all({}, {plc}, {external, a, b, shared, manifest}, {}, {});
+
+  struct Case {
+    std::string source;
+    SovdEntityType type;
+    std::string id;
+  };
+  const std::vector<Case> cases = {{"plc", SovdEntityType::COMPONENT, "plc"},
+                                   {"plc/diagnostics", SovdEntityType::COMPONENT, "plc"},
+                                   {"plugin_dev", SovdEntityType::APP, "plugin_dev"},
+                                   {"plugin_dev/sub", SovdEntityType::APP, "plugin_dev"},
+                                   {"/a/camera", SovdEntityType::APP, "a_camera"},
+                                   {"/b/camera", SovdEntityType::APP, "b_camera"},
+                                   {"/b/camera/diagnostic_updater", SovdEntityType::APP, "b_camera"},
+                                   {"/powertrain/engine/temp_sensor", SovdEntityType::APP, "engine-temp-sensor"}};
+  uint64_t cursor = 0;
+  for (const auto & item : cases) {
+    SCOPED_TRACE(item.source);
+    auto owners = cache.resolve_reporting_entities(item.source);
+    ASSERT_EQ(owners.size(), 1u);
+    EXPECT_EQ(owners.front().type, item.type);
+    EXPECT_EQ(owners.front().id, item.id);
+    EXPECT_TRUE(faults::fault_in_source_scope(json{{"reporting_sources", {item.source}}},
+                                              faults::resolve_entity_source_fqns(cache, item.type, item.id)));
+    for (const auto & kind : {FaultEvent::EVENT_CONFIRMED, FaultEvent::EVENT_CLEARED}) {
+      auto event = make_fault_event(kind, "SOURCE_OWNER", 100);
+      event.fault.reporting_sources = {item.source};
+      enqueue_event(event);
+      httplib::Response res;
+      // Exercise the initial id-only prelude, then resume using this run's actual ids.
+      handler_->handle_stream(make_stream_request("127.0.0.1", cursor == 0 ? "" : nth_id(cursor)), res);
+      ++cursor;
+      auto output = read_stream_once(res, 1);
+      release_stream(res);
+      ASSERT_EQ(output.find("event: stream_reset\n"), std::string::npos);
+      auto payload = parse_sse_payload(output);
+      ASSERT_EQ(payload["event_type"], kind);
+      ASSERT_EQ(payload["fault"]["fault_code"], "SOURCE_OWNER");
+      ASSERT_EQ(payload["fault"]["reporting_sources"], json::array({item.source}));
+      EXPECT_EQ(payload["x-medkit"]["entity_id"], item.id);
+      EXPECT_EQ(payload["x-medkit"]["entity_type"], item.type == SovdEntityType::APP ? "apps" : "components");
+    }
+  }
+  for (const auto & source : {"/unrelated/camera", "/b/camera_extra", "plc_extra/sub", "missing"}) {
+    EXPECT_TRUE(cache.resolve_reporting_entities(source).empty()) << source;
+  }
+}
+
+TEST_F(SSEFaultHandlerTest, AmbiguousExternalSourceOmitsHint) {
+  using namespace ros2_medkit_gateway;
+  Component component;
+  component.id = "shared";
+  component.external = true;
+  App app;
+  app.id = "shared";
+  app.external = true;
+  auto & cache = const_cast<ThreadSafeEntityCache &>(node_->get_thread_safe_cache());
+  cache.update_all({}, {component}, {app}, {}, {});
+  auto event = make_fault_event(FaultEvent::EVENT_CONFIRMED, "AMBIGUOUS", 100);
+  uint64_t cursor = 0;
+  for (const auto & source : {"shared", "shared/channel"}) {
+    event.fault.reporting_sources = {source};
+    enqueue_event(event);
+    httplib::Response res;
+    handler_->handle_stream(make_stream_request("127.0.0.1", cursor == 0 ? "" : nth_id(cursor)), res);
+    ++cursor;
+    auto output = read_stream_once(res, 1);
+    release_stream(res);
+    ASSERT_EQ(output.find("event: stream_reset\n"), std::string::npos);
+    auto payload = parse_sse_payload(output);
+    ASSERT_EQ(payload["event_type"], FaultEvent::EVENT_CONFIRMED);
+    ASSERT_EQ(payload["fault"]["fault_code"], "AMBIGUOUS");
+    ASSERT_EQ(payload["fault"]["reporting_sources"], json::array({source}));
+    EXPECT_FALSE(payload.contains("x-medkit"));
+  }
+}
+
+TEST(FaultSourceRouting, TypedFeedPreservesSharedIdsWithoutSuffixRouting) {
+  using namespace ros2_medkit_gateway;
+  namespace fd = ros2_medkit::fault_detection;
+  class Source : public FaultEventSource {
+   public:
+    Callback callback;
+    FaultEventSubscription subscribe(Callback cb) override {
+      callback = std::move(cb);
+      return FaultEventSubscription([this]() {
+        callback = {};
+      });
+    }
+  } source;
+  ThreadSafeEntityCache cache;
+  Component plc;
+  plc.id = "plc";
+  plc.external = true;
+  App shared;
+  shared.id = "plc";
+  shared.bound_fqn = "/ros/plc";
+  App camera;
+  camera.id = "b_camera";
+  camera.bound_fqn = "/b/camera";
+  cache.update_all({}, {plc}, {shared, camera}, {}, {{"b/camera", "b_camera"}});
+  ResourceChangeNotifier notifier;
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::vector<ResourceChange> changes;
+  auto subscription = notifier.subscribe({}, [&](const ResourceChange & change) {
+    std::lock_guard<std::mutex> lock(mutex);
+    changes.push_back(change);
+    cv.notify_all();
+  });
+  TriggerFaultFeed feed(
+      source, notifier, {},
+      [&](const std::string & id) {
+        return cache.entity_types_of(id);
+      },
+      [&](const std::string & reporter) {
+        return cache.resolve_reporting_entities(reporter);
+      });
+  for (const auto & reporter :
+       {"/unknown/plc", "b/camera", "/b/camera_extra", "plc/sub", "/b/camera/diagnostics", "plc", "restored"}) {
+    fd::FaultEventRecord event;
+    event.event_type = fd::fault_event_type::kConfirmed;
+    event.fault.fault_code = "ROUTING";
+    event.fault.reporting_sources = {reporter};
+    source.callback(event);
+  }
+  camera.bound_fqn = "/new/camera";
+  cache.update_apps({shared, camera});
+  for (const auto & reporter : {"/b/camera/diagnostics", "/new/camera/diagnostics"}) {
+    fd::FaultEventRecord event;
+    event.event_type = fd::fault_event_type::kConfirmed;
+    event.fault.fault_code = "AFTER_REBIND";
+    event.fault.reporting_sources = {reporter};
+    source.callback(event);
+  }
+  bool delivered;
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    delivered = cv.wait_for(lock, 5s, [&]() {
+      return changes.size() >= 5;
+    });
+  }
+  notifier.unsubscribe(subscription);
+  ASSERT_TRUE(delivered);
+  ASSERT_EQ(changes.size(), 5u);
+  EXPECT_EQ(changes[0].entity_type, SovdEntityType::COMPONENT);
+  EXPECT_EQ(changes[0].entity_id, "plc");
+  EXPECT_EQ(changes[1].entity_type, SovdEntityType::APP);
+  EXPECT_EQ(changes[1].entity_id, "b_camera");
+  EXPECT_EQ(changes[2].entity_types.size(), 2u);
+  EXPECT_EQ(changes[2].entity_id, "plc");
+  EXPECT_EQ(changes[3].entity_type, SovdEntityType::UNKNOWN);
+  EXPECT_EQ(changes[3].entity_id, "restored");
+  EXPECT_EQ(changes[4].entity_id, "b_camera");
+  EXPECT_EQ(changes[4].value["reporting_sources"][0], "/new/camera/diagnostics");
+}
+
+TEST(FaultSourceRouting, ClosestBindingWinsAndEqualBindingsRemainAmbiguous) {
+  using namespace ros2_medkit_gateway;
+  ThreadSafeEntityCache cache;
+  App parent;
+  parent.id = "parent";
+  parent.bound_fqn = "/robot";
+  App child;
+  child.id = "child";
+  child.bound_fqn = "/robot/camera";
+  App mapped;
+  mapped.id = "mapped";
+  mapped.bound_fqn = "/robot";
+  Component external;
+  external.id = "device";
+  external.external = true;
+  App nested;
+  nested.id = "device/sensor";
+  nested.external = true;
+  cache.update_all({}, {external}, {parent, child, mapped, nested}, {}, {{"/robot", "mapped"}});
+  auto owners = cache.resolve_reporting_entities("/robot/camera/diagnostics");
+  ASSERT_EQ(owners.size(), 1u);
+  EXPECT_EQ(owners[0].id, "child");
+  owners = cache.resolve_reporting_entities("/robot/other");
+  ASSERT_EQ(owners.size(), 1u);
+  EXPECT_EQ(owners[0].id, "mapped");
+  owners = cache.resolve_reporting_entities("device/sensor/status");
+  ASSERT_EQ(owners.size(), 1u);
+  EXPECT_EQ(owners[0].id, "device/sensor");
+  App duplicate = child;
+  duplicate.id = "duplicate";
+  cache.update_apps({parent, child, duplicate});
+  EXPECT_EQ(cache.resolve_reporting_entities("/robot/camera/diagnostics").size(), 2u);
+}
+
+TEST(FaultSourceRouting, SharedChildDeliversOnceAndDistinctOwnersDoNotFanOut) {
+  using namespace ros2_medkit_gateway;
+  namespace fd = ros2_medkit::fault_detection;
+  class Source : public FaultEventSource {
+   public:
+    Callback callback;
+    FaultEventSubscription subscribe(Callback cb) override {
+      callback = std::move(cb);
+      return FaultEventSubscription([this]() {
+        callback = {};
+      });
+    }
+  } source;
+  ThreadSafeEntityCache cache;
+  Component component;
+  component.id = "plc";
+  component.external = true;
+  App app;
+  app.id = "plc";
+  app.external = true;
+  app.component_id = "plc";
+  Function unrelated;
+  unrelated.id = "plc";
+  App first;
+  first.id = "first";
+  first.bound_fqn = "/camera";
+  App second = first;
+  second.id = "second";
+  cache.update_all({}, {component}, {app, first, second}, {unrelated});
+  ResourceChangeNotifier notifier;
+  std::vector<ResourceChange> untyped, components, apps, functions;
+  notifier.subscribe({"faults", "", "", SovdEntityType::UNKNOWN}, [&](const ResourceChange & c) {
+    untyped.push_back(c);
+  });
+  notifier.subscribe({"faults", "", "", SovdEntityType::COMPONENT}, [&](const ResourceChange & c) {
+    components.push_back(c);
+  });
+  notifier.subscribe({"faults", "", "", SovdEntityType::APP}, [&](const ResourceChange & c) {
+    apps.push_back(c);
+  });
+  notifier.subscribe({"faults", "", "", SovdEntityType::FUNCTION}, [&](const ResourceChange & c) {
+    functions.push_back(c);
+  });
+  TriggerFaultFeed feed(
+      source, notifier, {},
+      [&](const std::string & id) {
+        return cache.entity_types_of(id);
+      },
+      [&](const std::string & reporter) {
+        return cache.resolve_reporting_entities(reporter);
+      });
+  fd::FaultEventRecord event;
+  event.fault.fault_code = "CHILD";
+  for (const auto & type :
+       {fd::fault_event_type::kConfirmed, fd::fault_event_type::kUpdated, fd::fault_event_type::kCleared}) {
+    event.event_type = type;
+    event.fault.reporting_sources = {"plc/channel"};
+    source.callback(event);
+    // Equally bound distinct Apps must not duplicate a common ancestor's change.
+    event.fault.reporting_sources = {"/camera/channel"};
+    source.callback(event);
+  }
+  event.fault.status = fd::fault_status::kHealed;
+  event.fault.reporting_sources = {"plc/channel"};
+  source.callback(event);
+  // An explicit valid mapping resolves the ambiguity.
+  cache.update_all({}, {component}, {app, first, second}, {unrelated}, {{"/camera", "second"}});
+  event.fault.fault_code = "MAPPED";
+  event.fault.reporting_sources = {"/camera/channel"};
+  source.callback(event);
+  // Drain the entire queue before asserting cardinality, including late duplicates.
+  notifier.shutdown();
+  ASSERT_EQ(untyped.size(), 5u);
+  ASSERT_EQ(components.size(), 4u);
+  ASSERT_EQ(apps.size(), 5u);
+  EXPECT_TRUE(functions.empty());
+  for (size_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(untyped[i].entity_type, SovdEntityType::UNKNOWN);
+    EXPECT_EQ(untyped[i].entity_types, (std::vector<SovdEntityType>{SovdEntityType::COMPONENT, SovdEntityType::APP}));
+    EXPECT_EQ(components[i].entity_type, SovdEntityType::COMPONENT);
+    EXPECT_EQ(apps[i].entity_type, SovdEntityType::APP);
+    EXPECT_EQ(untyped[i].entity_id, "plc");
+  }
+  EXPECT_EQ(untyped[0].change_type, ChangeType::CREATED);
+  EXPECT_EQ(untyped[1].change_type, ChangeType::UPDATED);
+  EXPECT_EQ(untyped[2].change_type, ChangeType::DELETED);
+  EXPECT_EQ(untyped[3].change_type, ChangeType::DELETED);
+  EXPECT_EQ(untyped[3].value["status"], fd::fault_status::kHealed);
+  EXPECT_EQ(untyped.back().entity_id, "second");
 }

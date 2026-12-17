@@ -21,6 +21,8 @@
 #include <unordered_set>
 #include <utility>
 
+#include "ros2_medkit_gateway/core/faults/fault_scope.hpp"
+
 namespace ros2_medkit_gateway {
 
 // ============================================================================
@@ -122,7 +124,8 @@ void ThreadSafeEntityCache::refresh_grew() {
                         area_index_.grew() || component_index_.grew() || app_index_.grew() || function_index_.grew() ||
                         component_to_apps_.grew() || component_to_subcomponents_.grew() || area_to_components_.grew() ||
                         area_to_subareas_.grew() || function_to_apps_.grew() || function_to_components_.grew() ||
-                        operation_index_.grew() || topic_type_cache_.grew() || node_to_app_.grew();
+                        operation_index_.grew() || topic_type_cache_.grew() || node_to_app_.grew() ||
+                        reporting_apps_.grew();
   if (any_grew) {
     grew_ = true;
     ++overflow_count_;
@@ -145,6 +148,7 @@ void ThreadSafeEntityCache::refresh_grew() {
   operation_index_.clear_grew();
   topic_type_cache_.clear_grew();
   node_to_app_.clear_grew();
+  reporting_apps_.clear_grew();
 }
 
 // ============================================================================
@@ -185,6 +189,7 @@ void ThreadSafeEntityCache::reserve(size_t capacity) {
   operation_index_.reserve(capacity);
   topic_type_cache_.reserve(capacity);
   node_to_app_.reserve(capacity);
+  reporting_apps_.reserve(capacity);
 
   seen_.assign(capacity, 0u);
   dead_ids_.reserve(capacity);
@@ -209,7 +214,8 @@ void ThreadSafeEntityCache::update_all(std::vector<Area> areas, std::vector<Comp
   bool changed = false;
   changed |= reconcile(areas_, area_index_, std::move(areas));
   changed |= reconcile(components_, component_index_, std::move(components));
-  changed |= reconcile(apps_, app_index_, std::move(apps));
+  const bool apps_changed = reconcile(apps_, app_index_, std::move(apps));
+  changed |= apps_changed;
   changed |= reconcile(functions_, function_index_, std::move(functions));
   changed |= patch_map(node_to_app_, std::move(node_to_app));
 
@@ -218,6 +224,9 @@ void ThreadSafeEntityCache::update_all(std::vector<Area> areas, std::vector<Comp
     return;
   }
 
+  if (apps_changed) {
+    rebuild_reporting_index();
+  }
   rebuild_relationship_indexes();
   rebuild_operation_index();
   last_update_ = std::chrono::system_clock::now();
@@ -261,6 +270,7 @@ void ThreadSafeEntityCache::update_apps(std::vector<App> apps) {
     refresh_grew();
     return;
   }
+  rebuild_reporting_index();
   rebuild_relationship_indexes();
   rebuild_operation_index();
   last_update_ = std::chrono::system_clock::now();
@@ -298,6 +308,60 @@ std::unordered_map<std::string, std::string> ThreadSafeEntityCache::get_node_to_
     result.emplace(fqn, app_id);
   });
   return result;
+}
+
+std::vector<faults::ReportingEntity>
+ThreadSafeEntityCache::resolve_reporting_entities(const std::string & source) const {
+  std::shared_lock lock(mutex_);
+  std::vector<faults::ReportingEntity> owners;
+  if (source.empty()) {
+    return owners;
+  }
+  // Walk closest first. At each boundary explicit mappings override inferred
+  // ROS bindings; a more distant mapping cannot steal a known child reporter.
+  auto ancestor = source;
+  while (!ancestor.empty()) {
+    const auto * component_slot = component_index_.find(ancestor);
+    if (component_slot && components_[*component_slot].external.value_or(false)) {
+      owners.push_back({SovdEntityType::COMPONENT, ancestor});
+    }
+    const auto * app_slot = app_index_.find(ancestor);
+    if (app_slot && apps_[*app_slot].external.value_or(false)) {
+      owners.push_back({SovdEntityType::APP, ancestor});
+    }
+    if (!owners.empty()) {
+      return owners;
+    }
+    const auto * mapped = node_to_app_.find(ancestor);
+    if (!mapped && ancestor.front() == '/') {
+      mapped = node_to_app_.find(ancestor.substr(1));
+    }
+    const auto * slots = reporting_apps_.find(ancestor);
+    if (mapped && slots) {
+      const auto * slot = app_index_.find(*mapped);
+      // A retained link may outlive its binding after update_apps(). Only
+      // prefer it if the app still owns this exact source boundary.
+      if (slot && std::find(slots->begin(), slots->end(), *slot) != slots->end()) {
+        return {{SovdEntityType::APP, *mapped}};
+      }
+    }
+    if (slots) {
+      for (const auto slot : *slots) {
+        if (apps_.is_live(slot)) {
+          owners.push_back({SovdEntityType::APP, apps_[slot].id});
+        }
+      }
+      if (!owners.empty()) {
+        return owners;
+      }
+    }
+    auto slash = ancestor.rfind('/');
+    if (slash == std::string::npos) {
+      break;
+    }
+    ancestor.resize(slash);
+  }
+  return owners;
 }
 
 std::string ThreadSafeEntityCache::resolve_node_to_app(const std::string & node_fqn) const {
@@ -1202,6 +1266,20 @@ std::vector<MemberRef> ThreadSafeEntityCache::get_members(SovdEntityType type, c
   }
 
   return members;
+}
+
+void ThreadSafeEntityCache::rebuild_reporting_index() {
+  // Rebuild under the writer lock after app reconciliation, so removed or
+  // rebound apps cannot leave stale slot owners. Retain the map's allocation.
+  reporting_apps_.reset();
+  apps_.for_each_live([&](uint32_t slot, const App & app) {
+    if (!app.external.value_or(false)) {
+      const auto fqn = app.effective_fqn();
+      if (!fqn.empty()) {
+        reporting_apps_.get_or_create(fqn).push_back(slot);
+      }
+    }
+  });
 }
 
 void ThreadSafeEntityCache::rebuild_operation_index() {

@@ -23,6 +23,7 @@
 #include <vector>
 #include "../src/openapi/capability_generator.hpp"
 #include "null_gateway_services.hpp"
+#include "ros2_medkit_gateway/core/faults/fault_scope.hpp"
 #include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
 #include "ros2_medkit_gateway/core/types/type_schema_provider.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_context.hpp"
@@ -223,4 +224,37 @@ TEST(EntityCacheAlloc, MissingDocsEntityDoesNotCopyTheGraph) {
     EXPECT_LE(count_allocations(paths[i]), small[i]) << paths[i];
   }
   EXPECT_EQ(generator.cache_entry_count(), 0u);
+}
+
+TEST(EntityCacheAlloc, ReportingLookupAllocationsDoNotScaleWithAppCount) {
+  ThreadSafeEntityCache cache(1024);
+  std::vector<App> apps;
+  App target;
+  target.id = "camera";
+  target.bound_fqn = "/robot/camera";
+  apps.push_back(target);
+  cache.update_apps(apps);
+  const std::string known = "/robot/camera/diagnostics";
+  const std::string unknown = "/unrelated/camera/diagnostics";
+  const auto count = [&](const std::string & source) {
+    g_allocations.store(0);
+    g_armed.store(true);
+    auto owners = cache.resolve_reporting_entities(source);
+    g_armed.store(false);
+    return g_allocations.load();
+  };
+  const auto known_small = count(known);
+  const auto unknown_small = count(unknown);
+  for (size_t i = 0; i < 1000; ++i) {
+    App app;
+    app.id = "app_" + std::to_string(i);
+    app.ros_binding = App::RosBinding{};
+    app.ros_binding->node_name = "long_camera_name_" + std::to_string(i);
+    app.ros_binding->namespace_pattern = "/unrelated_long_namespace";
+    apps.push_back(std::move(app));
+  }
+  cache.update_apps(apps);
+  EXPECT_EQ(count(known), known_small);
+  EXPECT_EQ(count(unknown), unknown_small);
+  EXPECT_TRUE(cache.resolve_reporting_entities(unknown).empty());
 }

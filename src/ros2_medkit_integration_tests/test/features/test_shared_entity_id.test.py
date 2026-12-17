@@ -19,7 +19,9 @@ Hybrid discovery. The manifest declares the external Components ``s7-plc``
 and ``temp_sensor``. The demo node ``temp_sensor`` is not declared, so it is
 served as the runtime App ``temp_sensor``: one id, two entity types. The
 manifest also declares the Component ``plc_unit``, and the test data provider
-plugin introspects an App ``plc_unit`` that sits on it.
+plugin introspects an external App ``plc_unit`` that sits on it. A separate
+external manifest Component ``external_unit`` hosts a second external App
+from the plugin for child-source delivery checks.
 
 - A fault reported under an id fires the triggers of the entities that hold
   the id, each once, and no trigger of an entity that does not hold it.
@@ -59,6 +61,7 @@ SHARED = 'temp_sensor'
 PLC = 's7-plc'
 NODE_FQN = '/powertrain/engine/temp_sensor'
 UNIT = 'plc_unit'
+EXTERNAL_UNIT = 'external_unit'
 # An id no entity of the fixture holds.
 UNHELD = 'no_such_entity'
 # Registered by the test data provider plugin: fires on every evaluation, also
@@ -92,6 +95,10 @@ components:
   - id: plc_unit
     name: "PLC unit"
     area: cell
+  - id: external_unit
+    name: "External unit"
+    area: cell
+    external: true
 """
 
 WORKDIR = tempfile.mkdtemp(prefix='medkit_shared_entity_id_')
@@ -138,6 +145,7 @@ def generate_test_description():
             'plugins.test_data_provider.path': _plugin_path('libtest_data_provider_plugin.so'),
             'plugins.test_data_provider.app_id': UNIT,
             'plugins.test_data_provider.app_component_id': UNIT,
+            'plugins.test_data_provider.second_app_id': EXTERNAL_UNIT,
             'plugins.test_data_provider.record_fault_changes': True,
         },
     )
@@ -147,7 +155,7 @@ class TestSharedEntityId(GatewayTestCase):
     """One id, an App and a Component."""
 
     MIN_EXPECTED_APPS = 2
-    REQUIRED_APPS = {SHARED, UNIT}
+    REQUIRED_APPS = {SHARED, UNIT, EXTERNAL_UNIT}
     REQUIRED_AREAS = {'cell'}
 
     @classmethod
@@ -347,31 +355,61 @@ class TestSharedEntityId(GatewayTestCase):
 
     def test_fault_under_app_and_its_component_id_fires_each_trigger_once(self):
         """A fault under the id of an App and the Component it sits on fires each trigger once."""
-        app = self.get_json(f'/apps/{UNIT}')
+        self._assert_shared_fault_delivered_once(
+            entity_id=UNIT, source=UNIT, code='UNIT_FAULT', marker='UNIT_MARKER')
+
+    def test_fault_under_shared_child_fires_each_trigger_and_plugin_filter_once(self):
+        """A child report is one change even through the hosted App hierarchy."""
+        for collection in ('components', 'apps'):
+            entity = self.get_json(f'/{collection}/{EXTERNAL_UNIT}')
+            self.assertIs(entity.get('x-medkit', {}).get('external'), True, entity)
+        self.poll_endpoint_until(FAULT_CHANGES, lambda d: d.get('subscribed'), timeout=30.0)
+        self._assert_shared_fault_delivered_once(
+            entity_id=EXTERNAL_UNIT, source=f'{EXTERNAL_UNIT}/channel',
+            code='EXTERNAL_CHILD_FAULT', marker='EXTERNAL_CHILD_MARKER')
+        changes = self.poll_endpoint_until(
+            FAULT_CHANGES,
+            lambda d: d['changes'] if all(
+                any(c['code'] == 'EXTERNAL_CHILD_MARKER' for c in d['changes'][name])
+                for name in ('untyped', 'app', 'component')) else None,
+            timeout=30.0)
+        counts = {name: sum(c['code'] == 'EXTERNAL_CHILD_FAULT' for c in items)
+                  for name, items in changes.items()}
+        # Four FAILED reports at confirmation_threshold=-2 emit one confirmation
+        # on report two, then two updates: each matching filter gets three calls.
+        self.assertEqual(counts, {'untyped': 3, 'app': 3, 'component': 3, 'function': 0},
+                         f'Unexpected child fault callback counts: {counts}; changes: {changes}')
+
+    def _assert_shared_fault_delivered_once(self, *, entity_id, source, code, marker):
+        app = self.get_json(f'/apps/{entity_id}')
         located_on = app.get('is-located-on') or app.get('_links', {}).get('is-located-on', '')
-        self.assertTrue(located_on.endswith(f'/components/{UNIT}'),
-                        f'the App {UNIT} does not sit on the Component {UNIT}: {app}')
-        comp_trig = self._fault_trigger('components', UNIT, EVERY_CHANGE)
-        app_trig = self._fault_trigger('apps', UNIT, EVERY_CHANGE)
+        self.assertTrue(located_on.endswith(f'/components/{entity_id}'),
+                        f'the App {entity_id} does not sit on the Component {entity_id}: {app}')
+        comp_trig = self._fault_trigger('components', entity_id, EVERY_CHANGE)
+        app_trig = self._fault_trigger('apps', entity_id, EVERY_CHANGE)
 
-        self._report_fault(UNIT, 'UNIT_FAULT')
-        self.wait_for_fault('', 'UNIT_FAULT')
+        self._report_fault(source, code)
+        self.wait_for_fault('', code)
         # A later fault on both streams marks the end of the first one's events.
-        self._report_fault(UNIT, 'UNIT_MARKER')
+        self._report_fault(entity_id, marker)
 
-        app_frames, app_end = self._frames(app_trig, 'UNIT_MARKER')
-        comp_frames, comp_end = self._frames(comp_trig, 'UNIT_MARKER')
+        app_frames, app_end = self._frames(app_trig, marker)
+        comp_frames, comp_end = self._frames(comp_trig, marker)
         self.assertEqual(app_end, 'code', f'the App trigger never got the marker: {app_frames}')
         self.assertEqual(
             comp_end, 'code', f'the Component trigger never got the marker: {comp_frames}')
-        app_events = [f for f in app_frames if 'UNIT_FAULT' in f]
-        comp_events = [f for f in comp_frames if 'UNIT_FAULT' in f]
-        self.assertGreaterEqual(
-            len(app_events), 1, f'the App trigger got no fault event: {app_frames}')
+        app_events = [f for f in app_frames if code in f]
+        comp_events = [f for f in comp_frames if code in f]
+        # _report_fault sends four FAILED reports. With this fixture's
+        # confirmation_threshold=-2, report one stays PREFAILED, report two
+        # confirms, and reports three and four update the confirmed fault.
         self.assertEqual(
-            len(comp_events), len(app_events),
-            f'the Component trigger got {len(comp_events)} frames for the {len(app_events)} '
-            f'fault events the App trigger got: {comp_events}')
+            len(app_events), 3,
+            f'the App trigger expected three fault events, got {len(app_events)}: {app_frames}')
+        self.assertEqual(
+            len(comp_events), 3,
+            f'the Component trigger expected three fault events, got {len(comp_events)}: '
+            f'{comp_frames}')
 
     def test_plugin_filters_get_a_fault_by_the_types_that_hold_its_id(self):
         """A plugin filter gets each fault once: untyped, or of a type holding the fault's id."""

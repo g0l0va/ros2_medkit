@@ -16,7 +16,10 @@
 
 #include <gtest/gtest.h>
 
+#include "ros2_medkit_gateway/core/faults/fault_scope.hpp"
+
 #include <atomic>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -207,4 +210,108 @@ TEST(EntityCacheSnapshot, ConcurrentRefreshesKeepRelationshipsConsistent) {
     EXPECT_TRUE(snapshot->validate().empty());
   }
   writer.join();
+}
+
+TEST(EntityCacheReporting, BindingChangesInvalidateLinksAndAgreeWithScopedGet) {
+  ThreadSafeEntityCache cache(16);
+  auto inferred = mkapp("inferred");
+  inferred.bound_fqn = "/b/camera";
+  auto mapped = mkapp("mapped");
+  mapped.bound_fqn = "/b/camera";
+  cache.update_all({}, {}, {inferred, mapped}, {}, {{"b/camera", "mapped"}});
+  const auto expect_owner = [&](const std::string & source, const std::string & id) {
+    auto owners = cache.resolve_reporting_entities(source);
+    ASSERT_EQ(owners.size(), 1u);
+    EXPECT_EQ(owners.front().id, id);
+    EXPECT_EQ(owners.front().type, SovdEntityType::APP);
+    EXPECT_TRUE(faults::fault_in_source_scope({{"reporting_sources", {source}}},
+                                              faults::resolve_entity_source_fqns(cache, SovdEntityType::APP, id)));
+  };
+  expect_owner("/b/camera", "mapped");
+  expect_owner("/b/camera/diagnostics", "mapped");
+  EXPECT_TRUE(cache.resolve_reporting_entities("b/camera").empty());
+  EXPECT_FALSE(faults::fault_in_source_scope({{"reporting_sources", {"b/camera"}}},
+                                             faults::resolve_entity_source_fqns(cache, SovdEntityType::APP, "mapped")));
+  auto snapshot = cache.snapshot();
+  mapped.bound_fqn = "/different";
+  cache.update_apps({inferred, mapped});  // Leaves the old explicit node link in place.
+  expect_owner("/b/camera/diagnostics", "inferred");
+  expect_owner("/different/diagnostics", "mapped");
+  EXPECT_FALSE(faults::fault_in_source_scope({{"reporting_sources", {"/b/camera/diagnostics"}}},
+                                             faults::resolve_entity_source_fqns(cache, SovdEntityType::APP, "mapped")));
+  ASSERT_EQ(snapshot->resolve_reporting_entities("/b/camera").size(), 1u);
+  EXPECT_EQ(snapshot->resolve_reporting_entities("/b/camera").front().id, "mapped");
+  cache.update_apps({mapped});
+  EXPECT_TRUE(cache.resolve_reporting_entities("/b/camera").empty());
+  auto replacement = mkapp("replacement");
+  replacement.bound_fqn = "/new";
+  cache.update_apps({replacement});  // Reuses a freed slot, never the old binding.
+  EXPECT_TRUE(cache.resolve_reporting_entities("/different").empty());
+  EXPECT_TRUE(cache.resolve_reporting_entities("/b/camera").empty());
+  expect_owner("/new/status", "replacement");
+  replacement.external = true;
+  cache.update_apps({replacement});
+  EXPECT_TRUE(cache.resolve_reporting_entities("/new").empty());
+  expect_owner("replacement/status", "replacement");
+  cache.update_all({}, {}, {}, {});
+  EXPECT_TRUE(cache.resolve_reporting_entities("replacement/status").empty());
+}
+
+TEST(EntityCacheReporting, OverlappingBindingsRefreshWithoutSuffixAttribution) {
+  ThreadSafeEntityCache cache(16);
+  auto parent = mkapp("parent");
+  parent.bound_fqn = "/robot";
+  auto child = mkapp("child");
+  child.bound_fqn = "/robot/camera";
+  auto duplicate = child;
+  duplicate.id = "duplicate";
+  auto unbound = mkapp("camera");
+  cache.update_all({}, {}, {parent, child, duplicate, unbound}, {}, {{"/robot", "parent"}});
+  auto owners = cache.resolve_reporting_entities("/robot/camera/status");
+  ASSERT_EQ(owners.size(), 2u);
+  std::set<std::string> ids;
+  for (const auto & owner : owners) {
+    ids.insert(owner.id);
+  }
+  EXPECT_EQ(ids, (std::set<std::string>{"child", "duplicate"}));
+  ASSERT_EQ(cache.resolve_reporting_entities("/robot/camera_extra").size(), 1u);
+  EXPECT_EQ(cache.resolve_reporting_entities("/robot/camera_extra").front().id, "parent");
+  for (const auto & source : {"", "/unknown/camera", "/robot_extra/camera", "camera", "robot/camera"}) {
+    EXPECT_TRUE(cache.resolve_reporting_entities(source).empty()) << source;
+  }
+  cache.update_all({}, {}, {child}, {}, {{"/robot/camera", "removed"}});
+  owners = cache.resolve_reporting_entities("/robot/camera/status");
+  ASSERT_EQ(owners.size(), 1u);
+  EXPECT_EQ(owners.front().id, "child");
+  EXPECT_TRUE(cache.resolve_reporting_entities("/robot/other").empty());
+  child.bound_fqn.reset();
+  child.ros_binding = App::RosBinding{};
+  child.ros_binding->node_name = "camera";
+  child.ros_binding->namespace_pattern = "/manifest";
+  cache.update_all({}, {}, {child}, {});
+  EXPECT_TRUE(cache.resolve_reporting_entities("/robot/camera").empty());
+  ASSERT_EQ(cache.resolve_reporting_entities("/manifest/camera/status").size(), 1u);
+  EXPECT_EQ(cache.resolve_reporting_entities("/manifest/camera/status").front().id, "child");
+  cache.update_all({}, {}, {}, {});
+  EXPECT_TRUE(cache.resolve_reporting_entities("/manifest/camera/status").empty());
+}
+
+TEST(EntityCacheReporting, ReservedBindingIndexDoesNotGrowDuringChurn) {
+  ThreadSafeEntityCache cache(16);
+  for (int tick = 0; tick < 100; ++tick) {
+    auto app = mkapp("camera");
+    const std::string path = tick % 2 == 0 ? "/a/camera" : "/b/camera";
+    app.bound_fqn = path;
+    if (tick % 2 == 0) {
+      cache.update_all({}, {}, {app}, {});
+    } else {
+      cache.update_apps({app});
+    }
+    ASSERT_EQ(cache.resolve_reporting_entities(path).size(), 1u);
+    EXPECT_TRUE(cache.resolve_reporting_entities(tick % 2 == 0 ? "/b/camera" : "/a/camera").empty());
+    const auto generation = cache.generation();
+    cache.update_apps({app});
+    EXPECT_EQ(cache.generation(), generation);
+    EXPECT_FALSE(cache.get_stats().grew);
+  }
 }
