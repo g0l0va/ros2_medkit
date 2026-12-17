@@ -3090,18 +3090,23 @@ list nor read, change or delete the area's. Through the hierarchy a trigger
 catches the changes of the apps under its entity. A software update's status
 names no entity of a type - only its update id - and is matched by that id.
 
-A fault is a change of the entity its first reporting source names. A source
-that is the node a manifest app is bound to names that app. Any other source,
-the FQN of a runtime node included, is a bare id (its last path segment), and
-the fault is a change of each entity that holds that id: a component and an
-app both named ``x`` both see a fault reported under ``x`` or under
-``/ns/x``, and an entity that does not hold the id sees none of it. Each
-trigger fires once for the fault, also when it matches it both directly and
-through the hierarchy, as the component ``x`` does when the app ``x`` is one of
-its apps. A fault under a bare id no entity holds, such as the id of an entity
-discovery has not listed yet, names no entity type and is matched by its id
-alone: a trigger on that id restored before discovery fires, whatever the type
-of its entity.
+A fault is a change of the entity its first reporting source names. Path
+sources use the same resolution policy as the global fault stream: external
+Component and App ids, explicit node mappings, then runtime or manifest ROS
+bindings. Descendants match at a path boundary, using the closest known source;
+explicit mappings win over inferred bindings at the same path. An unknown path
+never routes to an unrelated entity by its last segment.
+When a path resolves to external entities sharing an id, it produces one
+change for those resolved types, including indirect hierarchy matches. A path
+with equally matching distinct App ids and no valid explicit mapping is
+ambiguous and produces no trigger notification.
+
+A bare id retains shared-id routing: a component and an app both named ``x``
+both see a fault reported under ``x``. Each trigger fires once, including when
+it matches both directly and through the hierarchy. A bare id no entity holds,
+such as an entity discovery has not listed yet, is matched by id alone: a
+trigger restored before discovery fires, whatever its entity type. The global
+fault stream omits its singular entity hint when direct ownership is ambiguous.
 
 **Observable resource collections:**
 
@@ -4691,10 +4696,16 @@ Other extensions beyond SOVD:
 - ``GET /faults/stream`` - SSE real-time fault notifications. Each event payload carries an
   optional ``x-medkit`` SOVD payload-extension object with ``entity_type`` and ``entity_id``
   fields when the gateway can resolve the fault's first reporting source back to an entity,
-  so consumers can hit ``/{entity_type}/{entity_id}/bulk-data/rosbags/{fault_code}`` directly
-  without enumerating entities - that address serves the fault's newest recording. To reach an
-  older one, list ``/bulk-data/rosbags`` and use the descriptor ``id``. Resolution is snapshotted at event arrival; the entire
-  ``x-medkit`` object is omitted when no entity can be resolved. Each gateway run starts
+  identifying that reporter's fault scope. When all reporting sources fall within that scope,
+  ``/{entity_type}/{entity_id}/bulk-data/rosbags/{fault_code}`` serves the newest recording.
+  Multi-reporter faults may require a broader scope containing every reporter. To reach an
+  older recording, list ``/bulk-data/rosbags`` in the appropriate scope and use the descriptor
+  ``id``. Resolution is snapshotted at event arrival. Local events omit the entire
+  ``x-medkit`` object when no unique entity can be resolved; relayed peer events
+  retain ``x-medkit.peer`` even without an entity hint. External
+  Components and Apps resolve by their reporting ids; ROS sources resolve through
+  explicit mappings or the closest known runtime or manifest binding, including
+  descendants at a path boundary. Each gateway run starts
   numbering events at a random id, so a run does not know an id from an earlier one. When
   the stream cannot resume from ``Last-Event-ID`` (the id was not issued by this run, or the
   events after it were evicted), the first frame is a ``stream_reset`` event with an empty

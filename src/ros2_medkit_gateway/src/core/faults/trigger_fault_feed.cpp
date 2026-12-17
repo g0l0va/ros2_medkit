@@ -24,9 +24,10 @@ namespace ros2_medkit_gateway {
 namespace fd = ros2_medkit::fault_detection;
 
 TriggerFaultFeed::TriggerFaultFeed(FaultEventSource & source, ResourceChangeNotifier & notifier,
-                                   NodeToEntityFn resolver, EntityTypesFn entity_types)
+                                   NodeToEntityFn resolver, EntityTypesFn entity_types, SourceResolver source_resolver)
   : notifier_(notifier)
   , resolver_(std::move(resolver))
+  , source_resolver_(std::move(source_resolver))
   , entity_types_(std::move(entity_types))
   , subscription_(source.subscribe([this](const fd::FaultEventRecord & event) {
     on_event(event);
@@ -49,22 +50,27 @@ void TriggerFaultFeed::on_event(const fd::FaultEventRecord & event) {
   nlohmann::json fault_json = fault_record_to_json(event.fault);
   fault_json["event_type"] = event.event_type;
 
-  // The resolver maps a reporting node to its App. Without a mapping the last path segment is the entity id.
+  if (event.fault.reporting_sources.empty() || event.fault.reporting_sources.front().empty()) {
+    return;
+  }
+  const auto & source = event.fault.reporting_sources.front();
   std::string entity_id;
-  bool node_app = false;
-  if (!event.fault.reporting_sources.empty()) {
-    const auto & source = event.fault.reporting_sources[0];
-    if (resolver_) {
-      entity_id = resolver_(source);
+  std::vector<faults::ReportingEntity> owners;
+  const bool bare = source.find('/') == std::string::npos;
+  if (source_resolver_) {
+    if (!bare) {
+      owners = source_resolver_(source);
     }
-    node_app = !entity_id.empty();
-    if (entity_id.empty()) {
-      const auto last_slash = source.rfind('/');
-      entity_id = (last_slash != std::string::npos) ? source.substr(last_slash + 1) : source;
+  } else if (resolver_) {
+    entity_id = resolver_(source);
+    if (!entity_id.empty()) {
+      owners.push_back({SovdEntityType::APP, entity_id});
     }
   }
-  // No entity: a catch-all match would be unintended.
-  if (entity_id.empty()) {
+  // Only a genuinely bare source supports #830 shared-id routing. An unknown
+  // path must never notify an unrelated entity with the same leaf spelling.
+  entity_id = bare ? source : "";
+  if (owners.empty() && entity_id.empty()) {
     return;
   }
 
@@ -78,8 +84,20 @@ void TriggerFaultFeed::on_event(const fd::FaultEventRecord & event) {
 
   // The leading slash matches the resource_path that parse_resource_uri() gives a trigger.
   const std::string resource_path = "/" + event.fault.fault_code;
-  if (node_app) {
-    notifier_.notify("faults", SovdEntityType::APP, entity_id, resource_path, fault_json, change_type);
+  if (!owners.empty()) {
+    // Same-id owners describe one change, including when a holder also
+    // matches through its hosted App. Separate notifications duplicate that
+    // hierarchy match and untyped plugin callbacks. Distinct ids are ambiguous:
+    // do not fan out a report with no resolved ownership to their ancestors.
+    entity_id = owners.front().id;
+    std::vector<SovdEntityType> types;
+    for (const auto & owner : owners) {
+      if (owner.id != entity_id) {
+        return;
+      }
+      types.push_back(owner.type);
+    }
+    notifier_.notify_shared_id("faults", std::move(types), entity_id, resource_path, fault_json, change_type);
     return;
   }
   // A bare id names no type: the fault is one change of the entities that hold
@@ -91,6 +109,10 @@ void TriggerFaultFeed::on_event(const fd::FaultEventRecord & event) {
     types = entity_types_(entity_id);
   }
   notifier_.notify_shared_id("faults", std::move(types), entity_id, resource_path, fault_json, change_type);
+}
+
+void TriggerFaultFeed::set_source_resolver(TriggerFaultFeed::SourceResolver resolver) {
+  source_resolver_ = std::move(resolver);
 }
 
 }  // namespace ros2_medkit_gateway

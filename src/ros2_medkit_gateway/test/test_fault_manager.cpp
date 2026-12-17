@@ -460,6 +460,9 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberForwardsNamespacedFaultEvents) {
 
   ResourceChangeNotifier notifier;
   TriggerFaultSubscriber subscriber(node_.get(), notifier);
+  subscriber.set_node_to_entity_resolver([](const std::string & source) {
+    return source == "/pipeline/camera_node" ? "camera_node" : "";
+  });
   auto publisher =
       node_->create_publisher<ros2_medkit_msgs::msg::FaultEvent>("/robot4/fault_manager/events", rclcpp::QoS(10));
 
@@ -486,6 +489,60 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberForwardsNamespacedFaultEvents) {
   auto change = change_future.get();
   EXPECT_EQ(change.collection, "faults");
   EXPECT_EQ(change.entity_id, "camera_node");
+  EXPECT_EQ(change.resource_path, "/FAULT_1");
+  EXPECT_EQ(change.change_type, ros2_medkit_gateway::ChangeType::CREATED);
+  EXPECT_EQ(change.value["fault_code"], "FAULT_1");
+  EXPECT_EQ(change.value["event_type"], "fault_confirmed");
+
+  stop_spinning();
+  notifier.unsubscribe(subscription_id);
+}
+
+TEST_F(FaultManagerTest, TriggerFaultSubscriberUsesTypedSourceResolver) {
+  node_ = std::make_shared<rclcpp::Node>(
+      "test_trigger_fault_subscriber_forwarding",
+      rclcpp::NodeOptions().automatically_declare_parameters_from_overrides(true).parameter_overrides({
+          {"fault_manager.namespace", "/robot4"},
+      }));
+  executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
+  executor_->add_node(node_);
+
+  ResourceChangeNotifier notifier;
+  TriggerFaultSubscriber subscriber(node_.get(), notifier);
+  subscriber.set_source_resolver([](const std::string & source) {
+    std::vector<ros2_medkit_gateway::faults::ReportingEntity> owners;
+    if (source == "plc/diagnostics") {
+      owners.push_back({ros2_medkit_gateway::SovdEntityType::COMPONENT, "plc"});
+    }
+    return owners;
+  });
+  auto publisher =
+      node_->create_publisher<ros2_medkit_msgs::msg::FaultEvent>("/robot4/fault_manager/events", rclcpp::QoS(10));
+
+  std::promise<ResourceChange> change_promise;
+  auto change_future = change_promise.get_future();
+  auto subscription_id =
+      notifier.subscribe({"faults", "plc", "/FAULT_1"}, [&change_promise](const ResourceChange & change) {
+        change_promise.set_value(change);
+      });
+
+  ASSERT_TRUE(wait_for_subscription_count("/robot4/fault_manager/events", 1u));
+  start_spinning();
+
+  ros2_medkit_msgs::msg::FaultEvent event;
+  event.event_type = "fault_confirmed";
+  event.fault.fault_code = "FAULT_1";
+  event.fault.reporting_sources.push_back("plc/diagnostics");
+  event.fault.severity = ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR;
+  publisher->publish(event);
+
+  auto status = change_future.wait_for(2s);
+  ASSERT_EQ(status, std::future_status::ready);
+
+  auto change = change_future.get();
+  EXPECT_EQ(change.entity_type, ros2_medkit_gateway::SovdEntityType::COMPONENT);
+  EXPECT_EQ(change.collection, "faults");
+  EXPECT_EQ(change.entity_id, "plc");
   EXPECT_EQ(change.resource_path, "/FAULT_1");
   EXPECT_EQ(change.change_type, ros2_medkit_gateway::ChangeType::CREATED);
   EXPECT_EQ(change.value["fault_code"], "FAULT_1");
@@ -541,8 +598,8 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberResolverCalledAndEntityIdUsed) {
   notifier.unsubscribe(subscription_id);
 }
 
-TEST_F(FaultManagerTest, TriggerFaultSubscriberResolverEmptyFallsBackToLastSegment) {
-  // When resolver returns empty string, last-segment extraction is used.
+TEST_F(FaultManagerTest, TriggerFaultSubscriberResolverEmptyRejectsUnknownPath) {
+  // An unresolved path must not notify a holder with the same leaf id.
   node_ = std::make_shared<rclcpp::Node>("test_trigger_resolver_empty_fallback",
                                          rclcpp::NodeOptions().automatically_declare_parameters_from_overrides(true));
   executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
@@ -551,7 +608,7 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberResolverEmptyFallsBackToLastSegme
   ResourceChangeNotifier notifier;
   TriggerFaultSubscriber subscriber(node_.get(), notifier);
 
-  // Resolver always returns empty -> fallback to last segment
+  // Resolver does not recognize this path.
   subscriber.set_node_to_entity_resolver([](const std::string & /*fqn*/) -> std::string {
     return "";
   });
@@ -575,18 +632,24 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberResolverEmptyFallsBackToLastSegme
   event.fault.severity = ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR;
   publisher->publish(event);
 
+  EXPECT_EQ(change_future.wait_for(200ms), std::future_status::timeout);
+  // Positive control on the same publisher: bare ids retain pre-discovery routing.
+  event.fault.reporting_sources = {"fallback_node"};
+  publisher->publish(event);
+
   auto status = change_future.wait_for(2s);
   ASSERT_EQ(status, std::future_status::ready);
 
   auto change = change_future.get();
+  EXPECT_EQ(change.value["reporting_sources"][0], "fallback_node");
   EXPECT_EQ(change.entity_id, "fallback_node");
 
   stop_spinning();
   notifier.unsubscribe(subscription_id);
 }
 
-TEST_F(FaultManagerTest, TriggerFaultSubscriberNoResolverUsesLastSegment) {
-  // When no resolver is set, last-segment extraction works as before.
+TEST_F(FaultManagerTest, TriggerFaultSubscriberNoResolverRejectsUnknownPath) {
+  // Without a resolver only bare ids can be routed.
   node_ = std::make_shared<rclcpp::Node>("test_trigger_no_resolver",
                                          rclcpp::NodeOptions().automatically_declare_parameters_from_overrides(true));
   executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
@@ -615,10 +678,16 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberNoResolverUsesLastSegment) {
   event.fault.severity = ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR;
   publisher->publish(event);
 
+  EXPECT_EQ(change_future.wait_for(200ms), std::future_status::timeout);
+  // Positive control on the same publisher: bare ids retain pre-discovery routing.
+  event.fault.reporting_sources = {"camera_proc"};
+  publisher->publish(event);
+
   auto status = change_future.wait_for(2s);
   ASSERT_EQ(status, std::future_status::ready);
 
   auto change = change_future.get();
+  EXPECT_EQ(change.value["reporting_sources"][0], "camera_proc");
   EXPECT_EQ(change.entity_id, "camera_proc");
 
   stop_spinning();

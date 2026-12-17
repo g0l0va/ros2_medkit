@@ -27,6 +27,11 @@ class ThreadSafeEntityCache;
 
 namespace faults {
 
+struct ReportingEntity {
+  SovdEntityType type;
+  std::string id;
+};
+
 /// Resolve the single fault-reporting source an app owns, or "" when it owns
 /// none. An external app (a plugin-introspected asset with no ROS binding)
 /// reports under its bare entity id; every other app owns its `effective_fqn()`.
